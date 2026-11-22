@@ -2,11 +2,25 @@ import * as Y from 'yjs';
 import { ArchivoProyecto } from '@prisma/client';
 import { EditorRepository, UpdateProjectFilesData } from './editor.repository';
 
+export const DEFAULT_PERSISTENCE_DEBOUNCE_MS = 5000;
+
 export class EditorService {
     private editorRepository: EditorRepository;
+    private static debounceTimers: Map<string, NodeJS.Timeout> = new Map();
 
     constructor(editorRepository: EditorRepository = new EditorRepository()) {
         this.editorRepository = editorRepository;
+    }
+
+    /**
+     * Extrae el texto consolidado (HTML, CSS, JavaScript) de las estructuras Y.Text del documento Y.Doc.
+     */
+    public extractYDocContent(doc: Y.Doc): Required<UpdateProjectFilesData> {
+        return {
+            html: doc.getText('index.html').toString(),
+            css: doc.getText('styles.css').toString(),
+            javascript: doc.getText('script.js').toString(),
+        };
     }
 
     /**
@@ -35,14 +49,56 @@ export class EditorService {
     }
 
     /**
-     * Persiste el estado actual de un documento Y.Doc en la tabla ArchivoProyecto.
+     * Persiste inmediatamente el estado actual consolidado de un documento Y.Doc en la tabla ArchivoProyecto.
+     * Cancela cualquier timer de debounce pendiente para evitar escrituras duplicadas.
      */
     public async persistYDocState(sessionId: string, doc: Y.Doc): Promise<ArchivoProyecto> {
-        const data: UpdateProjectFilesData = {
-            html: doc.getText('index.html').toString(),
-            css: doc.getText('styles.css').toString(),
-            javascript: doc.getText('script.js').toString(),
-        };
+        this.cancelDebouncedPersistence(sessionId);
+        const data = this.extractYDocContent(doc);
         return await this.editorRepository.updateBySessionId(sessionId, data);
+    }
+
+    /**
+     * Programa una persistencia con debounce (por defecto 5 segundos de inactividad) en PostgreSQL.
+     * Si ocurre una nueva modificación antes de cumplirse el tiempo, el temporizador se reinicia.
+     */
+    public scheduleDebouncedPersistence(
+        sessionId: string,
+        doc: Y.Doc,
+        debounceMs: number = DEFAULT_PERSISTENCE_DEBOUNCE_MS
+    ): void {
+        this.cancelDebouncedPersistence(sessionId);
+
+        const timer = setTimeout(() => {
+            EditorService.debounceTimers.delete(sessionId);
+            void this.persistYDocState(sessionId, doc).catch(() => {});
+        }, debounceMs);
+
+        if (typeof timer.unref === 'function') {
+            timer.unref();
+        }
+
+        EditorService.debounceTimers.set(sessionId, timer);
+    }
+
+    /**
+     * Cancela el temporizador de persistencia diferida activo para una sesión si existe.
+     */
+    public cancelDebouncedPersistence(sessionId: string): void {
+        const existingTimer = EditorService.debounceTimers.get(sessionId);
+        if (existingTimer) {
+            clearTimeout(existingTimer);
+            EditorService.debounceTimers.delete(sessionId);
+        }
+    }
+
+    /**
+     * Limpia todos los temporizadores de debounce activos (útil para cierre limpio y suites de pruebas).
+     */
+    public static clearAllDebounceTimers(): void {
+        for (const timer of EditorService.debounceTimers.values()) {
+            clearTimeout(timer);
+        }
+        EditorService.debounceTimers.clear();
     }
 }

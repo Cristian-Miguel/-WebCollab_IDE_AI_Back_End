@@ -3,7 +3,7 @@ import { Duplex } from 'stream';
 import { createRequire } from 'module';
 import * as Y from 'yjs';
 import { SessionRepository, MAX_ACTIVE_PARTICIPANTS } from '../session/session.repository';
-import { EditorService } from './editor.service';
+import { EditorService, DEFAULT_PERSISTENCE_DEBOUNCE_MS } from './editor.service';
 import { JwtManage } from '../../core/config/jwt_manage';
 
 const customRequire = createRequire(__filename);
@@ -46,6 +46,8 @@ const MESSAGE_AWARENESS = 1;
 /**
  * Servidor WebSocket interno en /yjs-ws para sincronización CRDT en tiempo real (< 200ms)
  * compatible con y-websocket (WebsocketProvider) y y-monaco (HU-06-08 y HU-12-14).
+ * Incluye persistencia en PostgreSQL (ArchivoProyecto) con debounce de 5 segundos de inactividad
+ * y hook de guardado al desconectarse el último usuario de la sala.
  */
 export class EditorYjsSocket {
     private wss: WsServer;
@@ -68,7 +70,15 @@ export class EditorYjsSocket {
         return EditorYjsSocket.roomConnections.get(sessionId)?.size ?? 0;
     }
 
+    public static getSessionYDoc(sessionId: string): Y.Doc | undefined {
+        return EditorYjsSocket.docs.get(sessionId);
+    }
+
     public static resetState(): void {
+        EditorService.clearAllDebounceTimers();
+        for (const doc of EditorYjsSocket.docs.values()) {
+            doc.destroy();
+        }
         EditorYjsSocket.docs.clear();
         EditorYjsSocket.awarenessMap.clear();
         EditorYjsSocket.roomConnections.clear();
@@ -158,7 +168,8 @@ export class EditorYjsSocket {
             const awareness = new awarenessProtocol.Awareness(doc);
             EditorYjsSocket.awarenessMap.set(sessionId, awareness);
 
-            doc.on('update', (update: Uint8Array, origin: unknown) => {
+            const activeDoc = doc;
+            activeDoc.on('update', (update: Uint8Array, origin: unknown) => {
                 const encoder = encoding.createEncoder();
                 encoding.writeVarUint(encoder, MESSAGE_SYNC);
                 syncProtocol.writeUpdate(encoder, update);
@@ -172,6 +183,13 @@ export class EditorYjsSocket {
                         }
                     }
                 }
+
+                // Debounce de 5 segundos de inactividad para persistir HTML, CSS y JS en ArchivoProyecto
+                this.editorService.scheduleDebouncedPersistence(
+                    sessionId,
+                    activeDoc,
+                    DEFAULT_PERSISTENCE_DEBOUNCE_MS
+                );
             });
         }
 
@@ -260,8 +278,22 @@ export class EditorYjsSocket {
                 roomClients.delete(ws);
                 if (roomClients.size === 0) {
                     EditorYjsSocket.roomConnections.delete(sessionId);
-                    if (doc) {
-                        void this.editorService.persistYDocState(sessionId, doc).catch(() => {});
+                    const currentDoc = EditorYjsSocket.docs.get(sessionId) || doc;
+                    // Hook de persistencia inmediata cuando el último usuario se desconecta de la sala
+                    if (currentDoc) {
+                        this.editorService.cancelDebouncedPersistence(sessionId);
+                        void this.editorService
+                            .persistYDocState(sessionId, currentDoc)
+                            .catch(() => {})
+                            .finally(() => {
+                                // Si ningún usuario nuevo se reconectó durante el guardado, liberar memoria RAM
+                                const activeClients = EditorYjsSocket.roomConnections.get(sessionId);
+                                if (!activeClients || activeClients.size === 0) {
+                                    EditorYjsSocket.awarenessMap.delete(sessionId);
+                                    EditorYjsSocket.docs.delete(sessionId);
+                                    currentDoc.destroy();
+                                }
+                            });
                     }
                 }
             }

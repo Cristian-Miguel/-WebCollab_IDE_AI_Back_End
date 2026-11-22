@@ -1,7 +1,9 @@
 import request from 'supertest';
 import http from 'http';
 import crypto from 'crypto';
+import { Readable } from 'stream';
 import { AddressInfo } from 'net';
+import axios from 'axios';
 import * as Y from 'yjs';
 import { app, httpServer } from '../src/app';
 import { DatabaseManage } from '../src/core/config/database_manage';
@@ -16,6 +18,7 @@ import {
     MS_PER_DAY
 } from '../src/modules/session/session.cleanup.job';
 import { resetAIRateLimitStore } from '../src/modules/ai-assistant/ai.rate-limit.middleware';
+import { OLLAMA_DEFAULT_MODEL, OLLAMA_DEFAULT_URL } from '../src/modules/ai-assistant/ai.service';
 import { EditorYjsSocket } from '../src/modules/editor/editor.yjs.socket';
 import { EditorService } from '../src/modules/editor/editor.service';
 import { RedisPresenceManage, REDIS_GLOBAL_ACTIVE_USERS_KEY } from '../src/core/config/redis_manage';
@@ -267,7 +270,7 @@ describe('HU-04, HU-06-08, HU-12-14, HU-16, HU-24, HU-26 & HU-27: Session, Limit
             expect(rejoinRes.body.data.participants).toHaveLength(4);
         });
 
-        it('WebSocket Double Validation & /yjs-ws Sync (< 200ms) - Should upgrade valid participant, reject 5th user with 403, and sync Y.Doc', async () => {
+        it('WebSocket Double Validation & /yjs-ws Sync (< 200ms) & CRDT Persistence to PostgreSQL (ArchivoProyecto) - Should upgrade valid participant, reject 5th user with 403, sync Y.Doc, and persist consolidated HTML/CSS/JS', async () => {
             const presenceSocket = new SessionPresenceSocket();
 
             const allowedCheck = await presenceSocket.validateSocketJoinLimit(sessionId, user4.userId);
@@ -362,6 +365,32 @@ describe('HU-04, HU-06-08, HU-12-14, HU-16, HU-24, HU-26 & HU-27: Session, Limit
 
             expect(syncLatency).toBeLessThan(200);
             expect(doc2.getText('index.html').toString()).toContain('<!DOCTYPE html>');
+
+            // Verificar persistencia consolidada de Y.Doc (HTML, CSS, JS) a PostgreSQL (ArchivoProyecto) con debounce
+            doc1.transact(() => {
+                const htmlText = doc1.getText('index.html');
+                htmlText.delete(0, htmlText.length);
+                htmlText.insert(0, '<!DOCTYPE html><html><body><h1>Persistido desde Yjs CRDT</h1></body></html>');
+
+                const cssText = doc1.getText('styles.css');
+                cssText.delete(0, cssText.length);
+                cssText.insert(0, 'body { background: #121212; color: #f5f5f5; }');
+
+                const jsText = doc1.getText('script.js');
+                jsText.delete(0, jsText.length);
+                jsText.insert(0, 'console.log("Guardado consolidado exitoso");');
+            });
+
+            editorService.scheduleDebouncedPersistence(sessionId, doc1, 40);
+            await new Promise<void>((resolve) => setTimeout(resolve, 90));
+
+            const persistedFiles = await prisma.archivoProyecto.findUnique({
+                where: { sesionId: sessionId },
+            });
+            expect(persistedFiles).toBeDefined();
+            expect(persistedFiles?.html).toContain('Persistido desde Yjs CRDT');
+            expect(persistedFiles?.css).toContain('background: #121212');
+            expect(persistedFiles?.javascript).toContain('Guardado consolidado exitoso');
 
             expect(RedisPresenceManage.getPresenceKey()).toBe(REDIS_GLOBAL_ACTIVE_USERS_KEY);
             expect(RedisPresenceManage.getPresenceKey(sessionId)).toBe(`session:${sessionId}:active_users`);
@@ -493,9 +522,38 @@ describe('HU-04, HU-06-08, HU-12-14, HU-16, HU-24, HU-26 & HU-27: Session, Limit
             });
         });
 
-        describe('HU-16 & HU-27: Sugerencias de Código mediante IA y Rate Limiting en Redis (POST /api/v1/ai/suggest)', () => {
+        describe('HU-16 & HU-27: Sugerencias de Código mediante IA (Ollama Local qwen2.5-coder:7b) y Rate Limiting en Redis (POST /api/v1/ai/suggest)', () => {
+            let axiosPostSpy: jest.SpyInstance;
+
             beforeEach(() => {
                 resetAIRateLimitStore();
+                delete process.env.OPENAI_API_KEY;
+                delete process.env.GEMINI_API_KEY;
+
+                axiosPostSpy = jest.spyOn(axios, 'post').mockImplementation(async () => {
+                    const ndjsonChunks = [
+                        JSON.stringify({
+                            model: OLLAMA_DEFAULT_MODEL,
+                            response: '<section class="ai-suggested-section">\n',
+                            done: false,
+                        }) + '\n',
+                        JSON.stringify({
+                            model: OLLAMA_DEFAULT_MODEL,
+                            response: '  <h2>Sección generada por Qwen2.5-Coder</h2>\n</section>',
+                            done: true,
+                        }) + '\n',
+                    ];
+                    return {
+                        status: 200,
+                        data: Readable.from(ndjsonChunks),
+                    } as any;
+                });
+            });
+
+            afterEach(() => {
+                if (axiosPostSpy) {
+                    axiosPostSpy.mockRestore();
+                }
             });
 
             it('POST /api/v1/ai/suggest - Should fail with 401 Unauthorized without JWT', async () => {
@@ -521,7 +579,7 @@ describe('HU-04, HU-06-08, HU-12-14, HU-16, HU-24, HU-26 & HU-27: Session, Limit
                 expect(res.status).toBe(400);
             });
 
-            it('POST /api/v1/ai/suggest - Should generate suggestion, persist in SugerenciaIA, and return 200 OK', async () => {
+            it('POST /api/v1/ai/suggest - Should call Ollama (http://localhost:11434/api/generate) with model qwen2.5-coder:7b, process stream, persist in SugerenciaIA, and return 200 OK', async () => {
                 const res = await request(app)
                     .post('/api/v1/ai/suggest')
                     .set('Authorization', `Bearer ${authToken}`)
@@ -533,12 +591,23 @@ describe('HU-04, HU-06-08, HU-12-14, HU-16, HU-24, HU-26 & HU-27: Session, Limit
                     });
 
                 expect(res.status).toBe(200);
+                expect(axiosPostSpy).toHaveBeenCalledWith(
+                    OLLAMA_DEFAULT_URL,
+                    expect.objectContaining({
+                        model: OLLAMA_DEFAULT_MODEL,
+                        stream: true,
+                        prompt: expect.stringContaining('Agrega una sección semántica debajo del título'),
+                    }),
+                    expect.objectContaining({
+                        responseType: 'stream',
+                    })
+                );
                 expect(res.body).toHaveProperty('data');
                 expect(res.body.data).toHaveProperty('id');
                 expect(res.body.data.sesionId).toBe(sessionId);
                 expect(res.body.data.usuarioId).toBe(userId);
                 expect(res.body.data.respuesta).toContain('ai-suggested-section');
-                expect(res.body.data.sugerencia).toContain('ai-suggested-section');
+                expect(res.body.data.sugerencia).toContain('Qwen2.5-Coder');
 
                 const savedInDb = await prisma.sugerenciaIA.findUnique({
                     where: { id: res.body.data.id },
