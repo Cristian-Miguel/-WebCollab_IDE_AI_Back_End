@@ -182,7 +182,7 @@ export class SessionRepository {
     }
 
     /**
-     * Obtiene la lista actualizada de participantes activos de una sesión.
+     * Obtiene la lista de participantes registrados como activos en BD para una sesión.
      */
     public async findActiveParticipants(sesionId: string): Promise<ParticipantWithUser[]> {
         return await this.client.participanteSesion.findMany({
@@ -201,6 +201,82 @@ export class SessionRepository {
             },
             orderBy: {
                 createdAt: 'asc',
+            },
+        });
+    }
+
+    /**
+     * Obtiene TODOS los participantes registrados en la sesión (activos e inactivos)
+     * para poder computar su estado online exclusivamente desde los sockets vivos / Redis Set.
+     */
+    public async findAllParticipantsBySession(sesionId: string): Promise<ParticipantWithUser[]> {
+        return await this.client.participanteSesion.findMany({
+            where: {
+                sesionId,
+            },
+            include: {
+                usuario: {
+                    select: {
+                        id: true,
+                        email: true,
+                        fullName: true,
+                    },
+                },
+            },
+            orderBy: {
+                createdAt: 'asc',
+            },
+        });
+    }
+
+    /**
+     * Sincroniza en PostgreSQL el flag activo de los participantes de una sesión
+     * para que refleje exactamente el conjunto de IDs realmente conectados en sockets/Redis.
+     */
+    public async syncParticipantsActiveStateWithOnlineIds(
+        sesionId: string,
+        onlineUserIds: string[]
+    ): Promise<void> {
+        await this.client.$transaction(async (tx) => {
+            await tx.participanteSesion.updateMany({
+                where: {
+                    sesionId,
+                    ...(onlineUserIds.length > 0
+                        ? { usuarioId: { notIn: onlineUserIds } }
+                        : {}),
+                },
+                data: { activo: false },
+            });
+
+            if (onlineUserIds.length > 0) {
+                await tx.participanteSesion.updateMany({
+                    where: {
+                        sesionId,
+                        usuarioId: { in: onlineUserIds },
+                    },
+                    data: { activo: true },
+                });
+            }
+        });
+    }
+
+    /**
+     * Elimina o desactiva a un participante de la sesión colaborativa (expulsión por propietario).
+     */
+    public async removeParticipantFromSession(
+        sesionId: string,
+        targetUserId: string
+    ): Promise<ParticipanteSesion | null> {
+        const existing = await this.findParticipant(sesionId, targetUserId);
+        if (!existing) {
+            return null;
+        }
+        return await this.client.participanteSesion.delete({
+            where: {
+                usuarioId_sesionId: {
+                    usuarioId: targetUserId,
+                    sesionId,
+                },
             },
         });
     }
@@ -256,6 +332,15 @@ export class SessionRepository {
                 throw new AppException('NOT_FOUND');
             }
 
+            const existingParticipant = await tx.participanteSesion.findUnique({
+                where: {
+                    usuarioId_sesionId: {
+                        usuarioId,
+                        sesionId,
+                    },
+                },
+            });
+
             const activeCount = await tx.participanteSesion.count({
                 where: {
                     sesionId,
@@ -263,7 +348,7 @@ export class SessionRepository {
                 },
             });
 
-            if (activeCount >= MAX_ACTIVE_PARTICIPANTS) {
+            if (!existingParticipant?.activo && activeCount >= MAX_ACTIVE_PARTICIPANTS) {
                 throw new AppException('SESSION_FULL');
             }
 

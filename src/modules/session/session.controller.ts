@@ -63,6 +63,39 @@ export class SessionController {
     };
 
     /**
+     * Handler para expulsar a un participante de la sesión colaborativa (DELETE /api/v1/sessions/:id/participants/:userId).
+     */
+    public kickParticipant = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+        try {
+            const requesterUserId = req.user?.sub;
+            if (!requesterUserId) {
+                throw new AppException('JWT_INVALID');
+            }
+
+            const sessionId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+            const targetUserId = Array.isArray(req.params.userId)
+                ? req.params.userId[0]
+                : req.params.userId;
+
+            const result = await this.sessionService.kickParticipant(
+                sessionId,
+                targetUserId,
+                requesterUserId
+            );
+
+            const response = new SuccessResponse(
+                result,
+                SUCCESS_MESSAGES.OPERATION_SUCCESSFUL,
+                SUCCESS_CODES.OK
+            );
+
+            res.status(response.httpCode).json(response.body);
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    /**
      * Handler para crear una nueva sesión colaborativa (POST /api/v1/sessions).
      * Devuelve el objeto de sesión creado con su UUID y código 201 Created.
      */

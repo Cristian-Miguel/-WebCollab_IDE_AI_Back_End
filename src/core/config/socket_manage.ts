@@ -51,6 +51,13 @@ export class SocketManageEvent {
             }
         );
 
+        this.socket.on(
+            'leave_session',
+            async (payload?: { sessionId?: string; userId?: string }) => {
+                await this.presenceSocket.handleLeaveSession(this.socket, payload);
+            }
+        );
+
         this.socket.on('disconnect', () => {
             void this.presenceSocket.handleDisconnect(this.socket);
         });

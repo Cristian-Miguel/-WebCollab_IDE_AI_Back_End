@@ -29,3 +29,19 @@ export const validateJoinSession = [
         .trim(),
     dataValidate,
 ];
+
+export const validateKickParticipant = [
+    param('id')
+        .notEmpty()
+        .withMessage('El ID de la sesión es requerido.')
+        .isString()
+        .withMessage('El ID de la sesión debe ser válido.')
+        .trim(),
+    param('userId')
+        .notEmpty()
+        .withMessage('El ID del participante a expulsar es requerido.')
+        .isString()
+        .withMessage('El ID del participante debe ser válido.')
+        .trim(),
+    dataValidate,
+];

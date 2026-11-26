@@ -4,6 +4,7 @@ import {
     CreateSessionData,
     JoinSessionResult,
     ActiveSessionListItem,
+    ParticipantWithUser,
 } from './session.repository';
 import { SessionPresenceSocket } from './session.presence.socket';
 import { AppException } from '../../core/exception/app_exception';
@@ -77,6 +78,65 @@ export class SessionService {
         SessionPresenceSocket.emitSessionDeleted(sessionId, userId);
 
         return closedSession;
+    }
+
+    /**
+     * Expulsa a un participante de la sesión colaborativa (DELETE /api/v1/sessions/:id/participants/:userId):
+     * - Valida que req.user.sub === sesion.propietarioId (403 Forbidden si no es propietario, 404 si no existe).
+     * - Valida que el propietario no pueda expulsarse a sí mismo (400 Bad Request).
+     * - Elimina/desactiva el registro en ParticipanteSesion, ejecuta SREM en Redis, emite 'user_kicked'
+     *   dirigido al usuario expulsado, fuerza su desconexión de la sala y actualiza la lista de presencia del resto.
+     */
+    public async kickParticipant(
+        sessionId: string,
+        targetUserId: string,
+        requesterUserId: string
+    ): Promise<{
+        sessionId: string;
+        kickedUserId: string;
+        participants: ParticipantWithUser[];
+    }> {
+        if (!requesterUserId) {
+            throw new AppException('JWT_INVALID');
+        }
+
+        const session = await this.sessionRepository.findById(sessionId);
+        if (!session) {
+            throw new AppException('NOT_FOUND');
+        }
+
+        if (session.propietarioId !== requesterUserId) {
+            throw new AppException(
+                'FORBIDDEN_RESOURCE',
+                null,
+                'Solo el propietario de la sesión puede expulsar participantes.'
+            );
+        }
+
+        if (targetUserId === requesterUserId || targetUserId === session.propietarioId) {
+            throw new AppException(
+                'VALIDATION_FAILED',
+                null,
+                'El propietario de la sesión no puede expulsarse a sí mismo.'
+            );
+        }
+
+        const participant = await this.sessionRepository.findParticipant(sessionId, targetUserId);
+        if (!participant) {
+            throw new AppException('NOT_FOUND', null, 'El participante indicado no pertenece a esta sesión.');
+        }
+
+        await this.sessionRepository.removeParticipantFromSession(sessionId, targetUserId);
+        await SessionPresenceSocket.kickParticipantFromRoom(sessionId, targetUserId, requesterUserId);
+
+        const presenceSocket = new SessionPresenceSocket(this.sessionRepository);
+        const { participants } = await presenceSocket.buildRealtimePresenceParticipants(sessionId);
+
+        return {
+            sessionId,
+            kickedUserId: targetUserId,
+            participants,
+        };
     }
 
     /**

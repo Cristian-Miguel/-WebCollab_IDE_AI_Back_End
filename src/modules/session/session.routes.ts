@@ -1,6 +1,10 @@
 import { Router } from 'express';
 import { SessionController } from './session.controller';
-import { validateCreateSession, validateJoinSession } from './session.validator';
+import {
+    validateCreateSession,
+    validateJoinSession,
+    validateKickParticipant,
+} from './session.validator';
 import { AuthMiddleware } from '../../modules/auth/auth_middleware';
 import { asyncWrapper } from '../../core/config/async_wrapper';
 
@@ -40,6 +44,18 @@ router.post(
     asyncWrapper(AuthMiddleware.validateToken),
     validateJoinSession,
     asyncWrapper(sessionController.joinSession)
+);
+
+/**
+ * @route DELETE /api/v1/sessions/:id/participants/:userId
+ * @desc Expulsa a un participante de la sesión colaborativa (Solo Propietario)
+ * @access Private (Requiere JWT - Solo Propietario)
+ */
+router.delete(
+    '/:id/participants/:userId',
+    asyncWrapper(AuthMiddleware.validateToken),
+    validateKickParticipant,
+    asyncWrapper(sessionController.kickParticipant)
 );
 
 /**
