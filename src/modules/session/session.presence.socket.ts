@@ -52,6 +52,34 @@ export class SessionPresenceSocket {
     }
 
     /**
+     * Limpia la presencia en memoria y en Redis de una sesión eliminada/cerrada
+     * y emite el evento 'session_deleted' a todos los clientes en la sala.
+     */
+    public static emitSessionDeleted(sessionId: string, deletedByUserId: string): void {
+        RedisPresenceManage.clearSession(sessionId);
+        SessionPresenceSocket.activeRoomSockets.delete(sessionId);
+        for (const [sockId, info] of SessionPresenceSocket.socketSessionMap.entries()) {
+            if (info.sessionId === sessionId) {
+                SessionPresenceSocket.socketSessionMap.delete(sockId);
+            }
+        }
+
+        if (!SessionPresenceSocket.ioInstance) {
+            return;
+        }
+
+        const payload = {
+            sessionId,
+            deletedByUserId,
+            estado: 'CERRADA',
+            message: 'La sesión colaborativa ha sido eliminada por su propietario.',
+        };
+
+        SessionPresenceSocket.ioInstance.to(sessionId).emit('session_deleted', payload);
+        SessionPresenceSocket.ioInstance.emit('session_deleted', payload);
+    }
+
+    /**
      * Emite el evento 'user_joined' con la lista actualizada de participantes activos.
      */
     public static emitUserJoined(sessionId: string, participants: ParticipantWithUser[]): void {

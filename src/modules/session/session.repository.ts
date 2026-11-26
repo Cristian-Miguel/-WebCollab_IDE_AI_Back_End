@@ -24,6 +24,18 @@ export interface JoinSessionResult {
     participants: ParticipantWithUser[];
 }
 
+export interface ActiveSessionListItem {
+    id: string;
+    nombre: string;
+    descripcion: string | null;
+    estado: EstadoSesion;
+    propietarioId: string;
+    createdAt: Date;
+    updatedAt: Date;
+    participantesCount: number;
+    participantesActivosCount: number;
+}
+
 export class SessionRepository {
     private client: PrismaClient;
 
@@ -66,6 +78,71 @@ export class SessionRepository {
             });
 
             return nuevaSesion;
+        });
+    }
+
+    /**
+     * Obtiene las sesiones colaborativas activas donde el usuario autenticado es propietario o participante,
+     * incluyendo id, nombre, descripcion, estado, propietarioId, fecha de creación y conteo de participantes.
+     */
+    public async findActiveSessionsForUser(userId: string): Promise<ActiveSessionListItem[]> {
+        const sessions = await this.client.sesionColaborativa.findMany({
+            where: {
+                estado: EstadoSesion.ACTIVA,
+                OR: [
+                    { propietarioId: userId },
+                    {
+                        participantes: {
+                            some: {
+                                usuarioId: userId,
+                            },
+                        },
+                    },
+                ],
+            },
+            include: {
+                _count: {
+                    select: {
+                        participantes: true,
+                    },
+                },
+                participantes: {
+                    where: { activo: true },
+                    select: { id: true },
+                },
+            },
+            orderBy: {
+                createdAt: 'desc',
+            },
+        });
+
+        return sessions.map((session) => ({
+            id: session.id,
+            nombre: session.nombre,
+            descripcion: session.descripcion,
+            estado: session.estado,
+            propietarioId: session.propietarioId,
+            createdAt: session.createdAt,
+            updatedAt: session.updatedAt,
+            participantesCount: session._count.participantes,
+            participantesActivosCount: session.participantes.length,
+        }));
+    }
+
+    /**
+     * Cierra/marca como CERRADA la sesión colaborativa y desactiva todos sus participantes en una transacción.
+     */
+    public async closeSessionTransaction(sesionId: string): Promise<SesionColaborativa> {
+        return await this.client.$transaction(async (tx) => {
+            await tx.participanteSesion.updateMany({
+                where: { sesionId },
+                data: { activo: false },
+            });
+
+            return await tx.sesionColaborativa.update({
+                where: { id: sesionId },
+                data: { estado: EstadoSesion.CERRADA },
+            });
         });
     }
 

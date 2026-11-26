@@ -12,6 +12,57 @@ export class SessionController {
     }
 
     /**
+     * Handler para listar las sesiones colaborativas activas donde el usuario autenticado
+     * es propietario o participante (GET /api/v1/sessions).
+     */
+    public listSessions = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+        try {
+            const userId = req.user?.sub;
+            if (!userId) {
+                throw new AppException('JWT_INVALID');
+            }
+
+            const sessions = await this.sessionService.listActiveSessions(userId);
+
+            const response = new SuccessResponse(
+                sessions,
+                SUCCESS_MESSAGES.DATA_FETCHED,
+                SUCCESS_CODES.OK
+            );
+
+            res.status(response.httpCode).json(response.body);
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    /**
+     * Handler para eliminar/cerrar una sesión colaborativa (DELETE /api/v1/sessions/:id).
+     * Valida estrictamente que req.user.sub === sesion.propietarioId (403 Forbidden si no es propietario, 404 si no existe).
+     */
+    public deleteSession = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+        try {
+            const userId = req.user?.sub;
+            if (!userId) {
+                throw new AppException('JWT_INVALID');
+            }
+
+            const sessionId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+            const deletedSession = await this.sessionService.deleteSession(sessionId, userId);
+
+            const response = new SuccessResponse(
+                deletedSession,
+                SUCCESS_MESSAGES.OPERATION_SUCCESSFUL,
+                SUCCESS_CODES.OK
+            );
+
+            res.status(response.httpCode).json(response.body);
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    /**
      * Handler para crear una nueva sesión colaborativa (POST /api/v1/sessions).
      * Devuelve el objeto de sesión creado con su UUID y código 201 Created.
      */
