@@ -7,50 +7,90 @@ export const DEFAULT_PERSISTENCE_DEBOUNCE_MS = 5000;
 export class EditorService {
     private editorRepository: EditorRepository;
     private static debounceTimers: Map<string, NodeJS.Timeout> = new Map();
+    // Guarda de hidratación única por sessionId mientras el Y.Doc viva en memoria RAM
+    private static hydrationPromises: Map<string, Promise<Y.Doc>> = new Map();
+    private static hydratedSessions: Set<string> = new Set();
 
     constructor(editorRepository: EditorRepository = new EditorRepository()) {
         this.editorRepository = editorRepository;
     }
 
     /**
-     * Extrae el texto consolidado (HTML, CSS, JavaScript) de las estructuras Y.Text del documento Y.Doc.
+     * Extrae el texto consolidado (HTML, CSS, JavaScript) de los tres textos CRDT
+     * estrictamente separados por sesión: ydoc.getText('html'), ydoc.getText('css') y ydoc.getText('javascript').
      */
     public extractYDocContent(doc: Y.Doc): Required<UpdateProjectFilesData> {
         return {
-            html: doc.getText('index.html').toString(),
-            css: doc.getText('styles.css').toString(),
-            javascript: doc.getText('script.js').toString(),
+            html: doc.getText('html').toString(),
+            css: doc.getText('css').toString(),
+            javascript: doc.getText('javascript').toString(),
         };
     }
 
     /**
-     * Carga un documento Y.Doc inicializado con el contenido de ArchivoProyecto en BD si existe.
+     * Hidrata el Y.Doc desde ArchivoProyecto en PostgreSQL ÚNICAMENTE una vez por sessionId
+     * mientras el documento viva en memoria RAM, y SOLO inserta en cada Y.Text si yText.length === 0.
+     * NUNCA vuelve a inyectar el contenido de PostgreSQL cuando un segundo usuario se conecta,
+     * cuando un cliente reconecta o después de ejecutar el guardado automático.
      */
     public async initializeYDocForSession(sessionId: string, doc: Y.Doc): Promise<Y.Doc> {
-        const projectFiles = await this.editorRepository.findBySessionId(sessionId);
-        if (projectFiles) {
-            const htmlText = doc.getText('index.html');
-            const cssText = doc.getText('styles.css');
-            const jsText = doc.getText('script.js');
-
-            doc.transact(() => {
-                if (htmlText.length === 0 && projectFiles.html) {
-                    htmlText.insert(0, projectFiles.html);
-                }
-                if (cssText.length === 0 && projectFiles.css) {
-                    cssText.insert(0, projectFiles.css);
-                }
-                if (jsText.length === 0 && projectFiles.javascript) {
-                    jsText.insert(0, projectFiles.javascript);
-                }
-            });
+        if (EditorService.hydratedSessions.has(sessionId)) {
+            return doc;
         }
-        return doc;
+
+        const existingPromise = EditorService.hydrationPromises.get(sessionId);
+        if (existingPromise) {
+            return await existingPromise;
+        }
+
+        const hydrationTask = (async () => {
+            try {
+                if (EditorService.hydratedSessions.has(sessionId)) {
+                    return doc;
+                }
+
+                const projectFiles = await this.editorRepository.findBySessionId(sessionId);
+                if (projectFiles && !EditorService.hydratedSessions.has(sessionId)) {
+                    const htmlText = doc.getText('html');
+                    const cssText = doc.getText('css');
+                    const jsText = doc.getText('javascript');
+
+                    doc.transact(() => {
+                        if (htmlText.length === 0 && projectFiles.html) {
+                            htmlText.insert(0, projectFiles.html);
+                        }
+                        if (cssText.length === 0 && projectFiles.css) {
+                            cssText.insert(0, projectFiles.css);
+                        }
+                        if (jsText.length === 0 && projectFiles.javascript) {
+                            jsText.insert(0, projectFiles.javascript);
+                        }
+                    }, 'db-initial-hydration');
+                }
+
+                EditorService.hydratedSessions.add(sessionId);
+                return doc;
+            } finally {
+                EditorService.hydrationPromises.delete(sessionId);
+            }
+        })();
+
+        EditorService.hydrationPromises.set(sessionId, hydrationTask);
+        return await hydrationTask;
     }
 
     /**
-     * Persiste inmediatamente el estado actual consolidado de un documento Y.Doc en la tabla ArchivoProyecto.
-     * Cancela cualquier timer de debounce pendiente para evitar escrituras duplicadas.
+     * Libera la guarda de hidratación en memoria únicamente cuando el Y.Doc se destruye de la RAM
+     * tras haberse desconectado el último cliente y completado el guardado final en PostgreSQL.
+     */
+    public static releaseSessionHydration(sessionId: string): void {
+        EditorService.hydratedSessions.delete(sessionId);
+        EditorService.hydrationPromises.delete(sessionId);
+    }
+
+    /**
+     * Persiste inmediatamente el estado actual consolidado del Y.Doc hacia PostgreSQL (ArchivoProyecto)
+     * haciendo únicamente update/upsert desde yText.toString() sin disparar escrituras de vuelta al Y.Doc.
      */
     public async persistYDocState(sessionId: string, doc: Y.Doc): Promise<ArchivoProyecto> {
         this.cancelDebouncedPersistence(sessionId);
@@ -59,8 +99,8 @@ export class EditorService {
     }
 
     /**
-     * Programa una persistencia con debounce (por defecto 5 segundos de inactividad) en PostgreSQL.
-     * Si ocurre una nueva modificación antes de cumplirse el tiempo, el temporizador se reinicia.
+     * Programa una persistencia con debounce (por defecto 5 segundos de inactividad) hacia PostgreSQL.
+     * Solo lee yText.toString() y actualiza PostgreSQL sin mutar el Y.Doc.
      */
     public scheduleDebouncedPersistence(
         sessionId: string,
@@ -93,12 +133,14 @@ export class EditorService {
     }
 
     /**
-     * Limpia todos los temporizadores de debounce activos (útil para cierre limpio y suites de pruebas).
+     * Limpia todos los temporizadores de debounce activos y guardas de hidratación.
      */
     public static clearAllDebounceTimers(): void {
         for (const timer of EditorService.debounceTimers.values()) {
             clearTimeout(timer);
         }
         EditorService.debounceTimers.clear();
+        EditorService.hydrationPromises.clear();
+        EditorService.hydratedSessions.clear();
     }
 }

@@ -46,14 +46,18 @@ const MESSAGE_AWARENESS = 1;
 /**
  * Servidor WebSocket interno en /yjs-ws para sincronización CRDT en tiempo real (< 200ms)
  * compatible con y-websocket (WebsocketProvider) y y-monaco (HU-06-08 y HU-12-14).
- * Incluye persistencia en PostgreSQL (ArchivoProyecto) con debounce de 5 segundos de inactividad
- * y hook de guardado al desconectarse el último usuario de la sala.
+ * - Usa tres textos CRDT estrictamente separados por sesión: ydoc.getText('html'), ydoc.getText('css') y ydoc.getText('javascript').
+ * - Implementa guarda de inicialización única (docInitPromises) para evitar condiciones de carrera o doble hidratación
+ *   cuando múltiples conexiones o reconexiones llegan simultáneamente.
+ * - Incluye persistencia hacia PostgreSQL (ArchivoProyecto) con debounce de 5 segundos de inactividad
+ *   y guardado al desconectarse el último usuario de la sala, sin disparar escrituras de vuelta al Y.Doc.
  */
 export class EditorYjsSocket {
     private wss: WsServer;
     private sessionRepository: SessionRepository;
     private editorService: EditorService;
     private static docs: Map<string, Y.Doc> = new Map();
+    private static docInitPromises: Map<string, Promise<Y.Doc>> = new Map();
     private static awarenessMap: Map<string, any> = new Map();
     private static roomConnections: Map<string, Set<WsClient>> = new Map();
 
@@ -80,8 +84,74 @@ export class EditorYjsSocket {
             doc.destroy();
         }
         EditorYjsSocket.docs.clear();
+        EditorYjsSocket.docInitPromises.clear();
         EditorYjsSocket.awarenessMap.clear();
         EditorYjsSocket.roomConnections.clear();
+    }
+
+    /**
+     * Obtiene el Y.Doc en memoria para la sesión o lo inicializa e hidrata desde PostgreSQL
+     * exactamente una sola vez utilizando una promesa compartida por sessionId.
+     */
+    private async getOrInitializeSessionDoc(sessionId: string): Promise<Y.Doc> {
+        const existingDoc = EditorYjsSocket.docs.get(sessionId);
+        const pendingInit = EditorYjsSocket.docInitPromises.get(sessionId);
+
+        if (pendingInit) {
+            return await pendingInit;
+        }
+
+        if (existingDoc) {
+            return existingDoc;
+        }
+
+        const initPromise = (async () => {
+            const doc = new Y.Doc();
+            EditorYjsSocket.docs.set(sessionId, doc);
+
+            // Hidrata una única vez desde ArchivoProyecto (solo si cada Y.Text tiene length === 0)
+            await this.editorService.initializeYDocForSession(sessionId, doc);
+
+            const awareness = new awarenessProtocol.Awareness(doc);
+            EditorYjsSocket.awarenessMap.set(sessionId, awareness);
+
+            doc.on('update', (update: Uint8Array, origin: unknown) => {
+                // No re-transmitir ni reprogramar debounce durante la hidratación inicial desde BD
+                if (origin === 'db-initial-hydration') {
+                    return;
+                }
+
+                const encoder = encoding.createEncoder();
+                encoding.writeVarUint(encoder, MESSAGE_SYNC);
+                syncProtocol.writeUpdate(encoder, update);
+                const message = encoding.toUint8Array(encoder);
+
+                const roomClients = EditorYjsSocket.roomConnections.get(sessionId);
+                if (roomClients) {
+                    for (const client of roomClients) {
+                        if (client !== origin && client.readyState === 1) {
+                            client.send(message);
+                        }
+                    }
+                }
+
+                // Debounce de 5 segundos de inactividad para hacer solo update hacia PostgreSQL
+                this.editorService.scheduleDebouncedPersistence(
+                    sessionId,
+                    doc,
+                    DEFAULT_PERSISTENCE_DEBOUNCE_MS
+                );
+            });
+
+            return doc;
+        })();
+
+        EditorYjsSocket.docInitPromises.set(sessionId, initPromise);
+        try {
+            return await initPromise;
+        } finally {
+            EditorYjsSocket.docInitPromises.delete(sessionId);
+        }
     }
 
     /**
@@ -159,39 +229,7 @@ export class EditorYjsSocket {
     }
 
     private async handleConnection(ws: WsClient, sessionId: string): Promise<void> {
-        let doc = EditorYjsSocket.docs.get(sessionId);
-        if (!doc) {
-            doc = new Y.Doc();
-            EditorYjsSocket.docs.set(sessionId, doc);
-            await this.editorService.initializeYDocForSession(sessionId, doc);
-
-            const awareness = new awarenessProtocol.Awareness(doc);
-            EditorYjsSocket.awarenessMap.set(sessionId, awareness);
-
-            const activeDoc = doc;
-            activeDoc.on('update', (update: Uint8Array, origin: unknown) => {
-                const encoder = encoding.createEncoder();
-                encoding.writeVarUint(encoder, MESSAGE_SYNC);
-                syncProtocol.writeUpdate(encoder, update);
-                const message = encoding.toUint8Array(encoder);
-
-                const roomClients = EditorYjsSocket.roomConnections.get(sessionId);
-                if (roomClients) {
-                    for (const client of roomClients) {
-                        if (client !== origin && client.readyState === 1) {
-                            client.send(message);
-                        }
-                    }
-                }
-
-                // Debounce de 5 segundos de inactividad para persistir HTML, CSS y JS en ArchivoProyecto
-                this.editorService.scheduleDebouncedPersistence(
-                    sessionId,
-                    activeDoc,
-                    DEFAULT_PERSISTENCE_DEBOUNCE_MS
-                );
-            });
-        }
+        const doc = await this.getOrInitializeSessionDoc(sessionId);
 
         const awareness = EditorYjsSocket.awarenessMap.get(sessionId);
         const clients = EditorYjsSocket.roomConnections.get(sessionId) ?? new Set<WsClient>();
@@ -279,18 +317,19 @@ export class EditorYjsSocket {
                 if (roomClients.size === 0) {
                     EditorYjsSocket.roomConnections.delete(sessionId);
                     const currentDoc = EditorYjsSocket.docs.get(sessionId) || doc;
-                    // Hook de persistencia inmediata cuando el último usuario se desconecta de la sala
+                    // Guardado al desconectarse el último cliente: solo hace update hacia PostgreSQL leyendo yText.toString()
                     if (currentDoc) {
                         this.editorService.cancelDebouncedPersistence(sessionId);
                         void this.editorService
                             .persistYDocState(sessionId, currentDoc)
                             .catch(() => {})
                             .finally(() => {
-                                // Si ningún usuario nuevo se reconectó durante el guardado, liberar memoria RAM
+                                // Si ningún usuario nuevo se reconectó durante el guardado, liberar memoria RAM y guarda de hidratación
                                 const activeClients = EditorYjsSocket.roomConnections.get(sessionId);
                                 if (!activeClients || activeClients.size === 0) {
                                     EditorYjsSocket.awarenessMap.delete(sessionId);
                                     EditorYjsSocket.docs.delete(sessionId);
+                                    EditorService.releaseSessionHydration(sessionId);
                                     currentDoc.destroy();
                                 }
                             });
