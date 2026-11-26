@@ -14,6 +14,7 @@ import { EditorYjsSocket } from './modules/editor/editor.yjs.socket';
 import AuthRoutes from './modules/auth/auth_routes';
 import SessionRoutes from './modules/session/session.routes';
 import AIRoutes from './modules/ai-assistant/ai.routes';
+import DashboardRoutes from './modules/dashboard/dashboard.routes';
 import { exceptionManage } from './core/exception/exception_manage';
 import UserRoutes from './modules/user/user_routes';
 import cookieParser from 'cookie-parser';
@@ -94,6 +95,7 @@ export class Server {
             user: `${this.mainRoute}/user`,
             sessions: `${this.mainRoute}/sessions`,
             ai: `${this.mainRoute}/ai`,
+            dashboard: `${this.mainRoute}/dashboard`,
         };
     }
 
@@ -105,6 +107,7 @@ export class Server {
         this.app.use(this.routesSrc.user, UserRoutes);
         this.app.use(this.routesSrc.sessions, SessionRoutes);
         this.app.use(this.routesSrc.ai, AIRoutes);
+        this.app.use(this.routesSrc.dashboard, DashboardRoutes);
 
         this.app.get('/', (req, res) => {
             res.status(200).json({
