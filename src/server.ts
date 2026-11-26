@@ -93,6 +93,7 @@ export class Server {
         return {
             auth: `${this.mainRoute}/auth`,
             user: `${this.mainRoute}/user`,
+            users: `${this.mainRoute}/users`,
             sessions: `${this.mainRoute}/sessions`,
             ai: `${this.mainRoute}/ai`,
             dashboard: `${this.mainRoute}/dashboard`,
@@ -105,6 +106,7 @@ export class Server {
     private routes(): void {
         this.app.use(this.routesSrc.auth, AuthRoutes);
         this.app.use(this.routesSrc.user, UserRoutes);
+        this.app.use(this.routesSrc.users, UserRoutes);
         this.app.use(this.routesSrc.sessions, SessionRoutes);
         this.app.use(this.routesSrc.ai, AIRoutes);
         this.app.use(this.routesSrc.dashboard, DashboardRoutes);

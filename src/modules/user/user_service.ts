@@ -1,7 +1,5 @@
-// src/modules/auth/auth_service.ts
-
 import { BcryptManage } from '../../core/config/bcript_manage';
-import { JwtManage, AccessTokenPayload, RefreshTokenPayload } from '../../core/config/jwt_manage';
+import { JwtManage, AccessTokenPayload } from '../../core/config/jwt_manage';
 import { LoggerManage } from '../../core/config/logger';
 import { AppException } from '../../core/exception/app_exception';
 import { ROLES } from '../../core/const/roles';
@@ -16,9 +14,19 @@ import { DatabaseManage } from '../../core/config/database_manage';
 import { SuccessResponse } from '../../core/model/success';
 import { FilterOrderAdapter, Filter, Order } from '../../core/config/filter_order_adapter';
 import { SUCCESS_CODES, SUCCESS_MESSAGES } from '../../core/const/sucess_message';
+import { PASSWORD_REGEX } from '../auth/auth.validator';
+
+export interface UpdateMyProfileInput {
+    fullName?: string;
+    birthDate?: string | Date;
+    profileImageUrl?: string;
+    currentPassword?: string;
+    newPassword?: string;
+    password?: string;
+}
 
 /**
- * @description Servicio que contiene la lógica de negocio para la autenticación (Login, Registro, Tokens, etc.).
+ * @description Servicio que contiene la lógica de negocio para la gestión de usuarios y perfil propio.
  */
 export class UserService {
     private userRepository: UserRepository;
@@ -30,16 +38,136 @@ export class UserService {
         this.roleRepository = new RoleRepository();
         this.prisma = DatabaseManage.getInstance();
     }
-    
+
     /**
-     * @description Proceso de inicio de sesión completo.
+     * @description Obtiene el perfil del usuario autenticado (`GET /api/v1/users/me`).
+     */
+    public async getMyProfile(userId: string): Promise<UserApi> {
+        const user = await this.userRepository.findUserById(userId);
+        if (!user || user.isDeleted) {
+            throw new AppException('USER_NOT_FOUND');
+        }
+
+        const userDomain = userToUserDomain(user, user.role);
+        userDomain.role = roleToRoleDomain(user.role);
+        userDomain.password = '';
+
+        return toUserApi(userDomain, userDomain.role);
+    }
+
+    /**
+     * @description Actualiza el perfil del usuario autenticado (`PATCH /api/v1/users/me`):
+     * `fullName`, `birthDate`, `profileImageUrl` y cambio opcional de contraseña validada.
+     */
+    public async updateMyProfile(
+        userId: string,
+        sessionId: string,
+        input: UpdateMyProfileInput
+    ): Promise<{ user: UserApi; accessToken: string }> {
+        const user = await this.userRepository.findUserById(userId);
+        if (!user || user.isDeleted) {
+            throw new AppException('USER_NOT_FOUND');
+        }
+
+        const dbUpdate: {
+            fullName?: string;
+            birthDate?: Date;
+            profileImageUrl?: string;
+            passwordHash?: string;
+        } = {};
+
+        if (typeof input.fullName === 'string') {
+            const trimmedName = input.fullName.trim();
+            if (trimmedName.length < 3 || trimmedName.length > 80) {
+                throw new AppException(
+                    'INVALID_FORMAT',
+                    null,
+                    'El nombre completo debe tener entre 3 y 80 caracteres.'
+                );
+            }
+            dbUpdate.fullName = trimmedName;
+        }
+
+        if (input.birthDate !== undefined && input.birthDate !== null && String(input.birthDate).trim() !== '') {
+            const parsedDate =
+                input.birthDate instanceof Date ? input.birthDate : new Date(String(input.birthDate));
+            if (Number.isNaN(parsedDate.getTime()) || parsedDate > new Date()) {
+                throw new AppException(
+                    'INVALID_FORMAT',
+                    null,
+                    'La fecha de nacimiento no es válida.'
+                );
+            }
+            dbUpdate.birthDate = parsedDate;
+        }
+
+        if (typeof input.profileImageUrl === 'string') {
+            dbUpdate.profileImageUrl = input.profileImageUrl.trim();
+        }
+
+        const candidateNewPassword =
+            typeof input.newPassword === 'string' && input.newPassword.length > 0
+                ? input.newPassword
+                : typeof input.password === 'string' && input.password.length > 0
+                ? input.password
+                : undefined;
+
+        if (candidateNewPassword) {
+            if (candidateNewPassword.length < 8 || candidateNewPassword.length > 16) {
+                throw new AppException('INVALID_PASSWORD_LENGTH');
+            }
+            if (!PASSWORD_REGEX.test(candidateNewPassword)) {
+                throw new AppException('INVALID_PASSWORD_FORMAT');
+            }
+
+            if (typeof input.currentPassword === 'string' && input.currentPassword.length > 0) {
+                const isCurrentValid = await BcryptManage.comparePassword(
+                    input.currentPassword,
+                    user.password
+                );
+                if (!isCurrentValid) {
+                    throw new AppException(
+                        'INVALID_CREDENTIALS',
+                        null,
+                        'La contraseña actual es incorrecta.'
+                    );
+                }
+            }
+
+            dbUpdate.passwordHash = await BcryptManage.hashPassword(candidateNewPassword);
+        }
+
+        const updatedUser = await this.userRepository.updateMyProfile(userId, dbUpdate);
+        const userDomain = userToUserDomain(updatedUser, updatedUser.role);
+        userDomain.role = roleToRoleDomain(updatedUser.role);
+        userDomain.password = '';
+
+        const userApi = toUserApi(userDomain, userDomain.role);
+        const newAccessToken = JwtManage.generateAccessToken(
+            updatedUser.id,
+            updatedUser.email,
+            updatedUser.profileImageUrl || '',
+            updatedUser.role.name,
+            sessionId
+        );
+
+        LoggerManage.info('User profile updated successfully.', { userId });
+
+        return {
+            user: userApi,
+            accessToken: newAccessToken,
+        };
+    }
+
+    /**
+     * @description Actualización administrativa/general de usuario.
      */
     public async update(userData: UserApi, token: string): Promise<UserApi> {
         const { email } = userData;
         const user = await this.userRepository.findUserByEmail(email);
         const payload = JwtManage.verifyAccessToken(token) as AccessTokenPayload;
 
-        if (!user || !user.isDeleted) {
+        if (!user || user.isDeleted) {
             throw new AppException('USER_NOT_FOUND');
         }
         
@@ -47,16 +175,13 @@ export class UserService {
             throw new AppException('ACCOUNT_LOCKED'); 
         }
 
-        if (!user.isEmailVerified) {
-             throw new AppException('EMAIL_NOT_VALIDATED');
-        }
-
-        if(user.id != token && user.role.name != ROLE_TYPE.ADMINISTRATOR) {
+        if (user.id !== payload.sub && payload.role !== ROLE_TYPE.ADMINISTRATOR) {
             throw new AppException('FORBIDDEN_RESOURCE');
         }
 
         const result = await this.prisma.$transaction(async (tx) => {
             let userDomain: UserDomain = toUserDomain(userData);
+            userDomain.id = user.id;
 
             const userDB: User = await this.userRepository.updateUser(userDomain, tx);
             const roleDB: Role = await this.roleRepository.getRoleByName(userDomain.role.name) as Role;
@@ -69,15 +194,13 @@ export class UserService {
             return toUserApi(userDomain, userDomain.role);
         });
 
-        LoggerManage.info('User logged in successfully.', { email });
+        LoggerManage.info('User updated successfully.', { email });
 
         return result;
     }
 
     /**
-     * @description Lógica de registro.
-     * @param userData Datos de registro.
-     * @param profileImageFile Archivo de imagen subido por Multer.
+     * @description Lógica de creación administrativa de usuario.
      */
     public async create(userData: UserApi, profileImageFile: Express.Multer.File | undefined, token: string): Promise<void> {
         const { password, ...rest } = userData;
@@ -139,28 +262,20 @@ export class UserService {
     
     /**
      * @description Obtener al usuario por medio de su UUID
-     * @param userId identificador del usuario
-     * @returns SuccessResponse<UserApi>
      */
     public async getUserById(userId: string, token: string): Promise<SuccessResponse<UserApi>> {
         const user = await this.userRepository.findUserById(userId);
         const payload = JwtManage.verifyAccessToken(token) as AccessTokenPayload;
 
-        if (payload.role === ROLES.CUSTOMER && payload.sub !== user?.id) {
-            throw new AppException('FORBIDDEN_RESOURCE');
-        }
-
-        if (payload.role !== ROLES.SUPPORT && payload.sub !== user?.id) {
-            throw new AppException('FORBIDDEN_RESOURCE');
-        }
-
         if (!user || user.isDeleted) {
             throw new AppException('USER_NOT_FOUND');
         }
-        const role = await this.roleRepository.getRoleByName(user.roleId);
-        if (!role) {
-            throw new AppException('ROLE_NOT_FOUND');
+
+        if (payload.sub !== user.id && payload.role !== ROLES.ADMIN && payload.role !== ROLES.SUPPORT) {
+            throw new AppException('FORBIDDEN_RESOURCE');
         }
+
+        const role = user.role;
         const userDomain = userToUserDomain(user, role);
         userDomain.role = roleToRoleDomain(role);
         userDomain.password = '';
@@ -168,7 +283,7 @@ export class UserService {
             toUserApi(userDomain, userDomain.role),
             {
                 code: SUCCESS_MESSAGES.USER_GET_SUCCESS.code,
-                message: SUCCESS_MESSAGES.USER_PAGINATE_SUCCESS.message,
+                message: SUCCESS_MESSAGES.USER_GET_SUCCESS.message,
             },
             SUCCESS_CODES.OK,
         );
@@ -178,25 +293,25 @@ export class UserService {
         const user = await this.userRepository.findUserById(userId);
         const payload = JwtManage.verifyAccessToken(token) as AccessTokenPayload;
 
-        if (payload.role === ROLES.CUSTOMER && payload.sub !== user?.id) {
-            throw new AppException('FORBIDDEN_RESOURCE');
-        }
-
-        if (payload.role !== ROLES.SUPPORT && payload.sub !== user?.id) {
-            throw new AppException('FORBIDDEN_RESOURCE');
-        }
-
         if (!user || user.isDeleted) {
             throw new AppException('USER_NOT_FOUND');
         }
 
+        if (payload.sub !== user.id && payload.role !== ROLES.ADMIN) {
+            throw new AppException('FORBIDDEN_RESOURCE');
+        }
+
         const uuid: string = await this.prisma.$transaction(async (tx) => {
             const uuidDelete = await this.userRepository.deleteUser(userId, tx);
+            await tx.sesionUsuario.updateMany({
+                where: { userId, isValid: true },
+                data: { isValid: false },
+            });
             return uuidDelete;
         });
         
         LoggerManage.info('User deleted successfully.', { userId });
-        return uuid
+        return uuid;
     }
 
     public async paginateUsers(token: string, page: number, limit: number, filterBy?: Filter[], orderBy?: Order): Promise<SuccessResponse<UserApi[]>> {
@@ -236,7 +351,7 @@ export class UserService {
         const usersApi: UserApi[] = [];
 
         for (const user of data) {
-            const role = await this.roleRepository.getRoleByName(user.roleId);
+            const role = user.role || (await this.roleRepository.getRoleByName(user.roleId));
             if (role) {
                 const userDomain = userToUserDomain(user, role);
                 userDomain.role = roleToRoleDomain(role);

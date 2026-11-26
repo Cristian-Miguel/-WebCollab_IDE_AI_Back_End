@@ -243,32 +243,65 @@ export class AuthService {
     }
 
     /**
-     * HU-25: Cierra la sesión del usuario, extrae el `jti` y `exp` del Access Token actual
-     * y lo registra en la lista negra de Redis (`blacklist:token:<jti>`) con el TTL restante.
+     * HU-25: Cierra la sesión del usuario, marca `SesionUsuario.isValid = false`, actualiza `lastLogout` en PostgreSQL
+     * y agrega el `jti` del Access Token a Redis dentro de un `try/catch` para nunca bloquear la respuesta.
      */
-    public async logout(sessionId: string, userId: string, accessToken?: string): Promise<void> {
-        const user = await this.userRepository.findUserById(userId);
-        if (!user || user.isDeleted) {
-            throw new AppException('SESSION_INACTIVE');
+    public async logout(
+        sessionId?: string,
+        userId?: string,
+        accessToken?: string,
+        refreshToken?: string
+    ): Promise<void> {
+        // 1. Agregar el jti del token a Redis dentro de un try/catch para que nunca bloquee si Redis falla o el token ya expiró
+        try {
+            if (accessToken) {
+                const { jti, exp } = JwtManage.extractJtiAndExp(accessToken);
+                const effectiveJti = jti || sessionId;
+                const ttlSeconds = RedisPresenceManage.calculateRemainingTtlSeconds(exp);
+                if (effectiveJti && ttlSeconds > 0) {
+                    await RedisPresenceManage.blacklistToken(effectiveJti, ttlSeconds);
+                }
+            }
+        } catch (redisError) {
+            LoggerManage.warn('Non-blocking Redis blacklist failure during logout.', {
+                userId,
+                sessionId,
+                error: redisError instanceof Error ? redisError.message : String(redisError),
+            });
         }
 
-        if (accessToken) {
-            const { jti, exp } = JwtManage.extractJtiAndExp(accessToken);
-            const effectiveJti = jti || sessionId;
-            const ttlSeconds = RedisPresenceManage.calculateRemainingTtlSeconds(exp);
-            if (effectiveJti && ttlSeconds > 0) {
-                await RedisPresenceManage.blacklistToken(effectiveJti, ttlSeconds);
-            }
+        // 2. Marcar SesionUsuario.isValid = false y actualizar lastLogout en PostgreSQL
+        try {
+            const refreshTokenHash = refreshToken
+                ? await BcryptManage.hashTokenForBlacklist(refreshToken).catch(() => undefined)
+                : undefined;
+
+            await this.prisma.$transaction(async (tx) => {
+                if (sessionId && userId) {
+                    await this.authRepository.invalidateSession(sessionId, userId, tx);
+                } else if (refreshTokenHash) {
+                    await tx.sesionUsuario.updateMany({
+                        where: { refreshTokenHash, isValid: true },
+                        data: { isValid: false },
+                    });
+                } else if (userId) {
+                    await this.authRepository.invalidateUserSessions(userId, tx);
+                }
+
+                if (userId) {
+                    const user = await this.userRepository.findUserById(userId);
+                    if (user && !user.isDeleted) {
+                        await this.userRepository.updateLastLogout(userId, tx);
+                    }
+                }
+            });
+        } catch (dbError) {
+            LoggerManage.warn('Error updating session/lastLogout during logout.', {
+                userId,
+                sessionId,
+                error: dbError instanceof Error ? dbError.message : String(dbError),
+            });
         }
-
-        await this.prisma.$transaction(async (tx) => {
-            const invalidated = await this.authRepository.invalidateSession(sessionId, userId, tx);
-            if (!invalidated) {
-                throw new AppException('SESSION_INACTIVE');
-            }
-
-            await this.userRepository.updateLastLogout(userId, tx);
-        });
 
         LoggerManage.info('User logged out and token blacklisted.', { userId, sessionId });
     }

@@ -1,11 +1,10 @@
-import { NextFunction, Request, Response } from 'express';
+import { NextFunction, Request, Response, CookieOptions } from 'express';
 import { AuthService } from './auth_service';
 import { SuccessResponse } from '../../core/model/success';
 import { SUCCESS_MESSAGES, SUCCESS_CODES } from '../../core/const/sucess_message';
 import { AuthLoginBody, AuthResponse } from './auth_model';
-import { CookieOptions } from 'express';
-import { uploadMiddleware } from '../../core/config/multer_manage';
 import { AppException } from '../../core/exception/app_exception';
+import { JwtManage } from '../../core/config/jwt_manage';
 
 /**
  * @description Controlador para manejar las peticiones HTTP relacionadas con la autenticación.
@@ -14,11 +13,17 @@ import { AppException } from '../../core/exception/app_exception';
 export class AuthController {
     private authService: AuthService;
 
-    // Configuración de la Cookie para el Refresh Token
-    private readonly COOKIE_OPTIONS: CookieOptions = {
+    // Opciones base compartidas para crear y limpiar la cookie httpOnly de refreshToken
+    private readonly BASE_COOKIE_OPTIONS: CookieOptions = {
         httpOnly: true, // CRITICO: Impide acceso desde JS del cliente
         secure: process.env.NODE_ENV === 'production', // Solo HTTPS en producción
         sameSite: 'strict', // Protección contra CSRF
+        path: '/', // Path explícito para coincidencia exacta al limpiar la cookie
+    };
+
+    // Configuración de la Cookie para el Refresh Token con expiración
+    private readonly COOKIE_OPTIONS: CookieOptions = {
+        ...this.BASE_COOKIE_OPTIONS,
         maxAge: 30 * 24 * 60 * 60 * 1000, // 30 días en milisegundos (coincide con JWT_REFRESH_EXPIRATION)
     };
 
@@ -98,27 +103,42 @@ export class AuthController {
     };
 
     /**
-     * @description Cierra la sesión del usuario, invalida la sesión en BD y agrega el `jti` del Access Token
-     * a la lista negra en Redis (`blacklist:token:<jti>`) con el TTL restante (HU-25).
+     * @description Cierra la sesión del usuario, marca `SesionUsuario.isValid = false`, actualiza `lastLogout`
+     * en PostgreSQL, agrega el `jti` del Access Token a Redis dentro de un try/catch sin bloquear,
+     * limpia la cookie `httpOnly` con las mismas opciones (`httpOnly`, `secure`, `sameSite`, `path`)
+     * y responde `200 OK` inmediatamente.
      */
     public logout = async (req: Request, res: Response): Promise<void> => {
-        if (!req.user) {
-            throw new AppException('JWT_MISSING_PAYLOAD');
-        }
-
         const rawToken =
             req.accessToken ||
             (req.headers.authorization?.startsWith('Bearer ')
-                ? req.headers.authorization.slice(7)
+                ? req.headers.authorization.slice(7).trim()
                 : undefined);
 
-        await this.authService.logout(req.user.sessionId, req.user.sub, rawToken);
+        const refreshCookie: string | undefined = req.cookies?.refreshToken;
 
-        res.clearCookie('refreshToken', {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: 'strict'
-        });
+        let sessionId = req.user?.sessionId;
+        let userId = req.user?.sub;
+
+        if ((!sessionId || !userId) && rawToken) {
+            const decoded = JwtManage.decodeTokenPayloadUnsafe(rawToken);
+            if (decoded) {
+                sessionId = sessionId || decoded.sessionId;
+                userId = userId || decoded.sub;
+            }
+        }
+
+        if ((!sessionId || !userId) && refreshCookie) {
+            const decodedRefresh = JwtManage.decodeTokenPayloadUnsafe(refreshCookie);
+            if (decodedRefresh) {
+                sessionId = sessionId || decodedRefresh.sessionId;
+                userId = userId || decodedRefresh.sub;
+            }
+        }
+
+        await this.authService.logout(sessionId, userId, rawToken, refreshCookie);
+
+        res.clearCookie('refreshToken', this.BASE_COOKIE_OPTIONS);
 
         const response = new SuccessResponse(
             null, 

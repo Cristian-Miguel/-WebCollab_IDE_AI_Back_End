@@ -1,7 +1,14 @@
-import { PrismaClient, User, RevokedToken, Role, ROLE_TYPE, Prisma } from '@prisma/client';
+import { PrismaClient, User, Role, ROLE_TYPE, Prisma } from '@prisma/client';
 import { DatabaseManage } from '../../core/config/database_manage';
 import { DBException } from '../../core/exception/db_exception';
 import { UserDomain } from './user_model';
+
+export interface UpdateMyProfileDbInput {
+    fullName?: string;
+    birthDate?: Date;
+    profileImageUrl?: string;
+    passwordHash?: string;
+}
 
 /**
  * @description Repositorio centralizado para operaciones de base de datos del modelo User.
@@ -11,20 +18,17 @@ export class UserRepository {
     private prisma: PrismaClient;
 
     constructor() {
-        // Obtener la única instancia de Prisma
         this.prisma = DatabaseManage.getInstance();
     }
 
     /**
      * @description Busca un usuario por su correo electrónico, incluyendo su rol.
-     * @param email El correo electrónico del usuario.
-     * @returns Una promesa que resuelve con el objeto UserWithRole o null.
      */
     public async findUserByEmail(email: string): Promise<(User & { role: Role }) | null> {
         try {
             const user = await this.prisma.user.findUnique({
                 where: { email },
-                include: { role: true } // Incluir el rol (necesario para el token)
+                include: { role: true }
             });
             return user;
         } catch (error) {
@@ -37,8 +41,6 @@ export class UserRepository {
 
     /**
      * @description Busca un usuario por su UUID, incluyendo su rol.
-     * @param userId El UUID del usuario.
-     * @returns Una promesa que resuelve con el objeto UserWithRole o null.
      */
     public async findUserById(userId: string): Promise<(User & { role: Role }) | null> {
         try {
@@ -48,7 +50,7 @@ export class UserRepository {
             });
             return user;
         } catch (error) {
-             if (error instanceof Prisma.PrismaClientKnownRequestError) {
+            if (error instanceof Prisma.PrismaClientKnownRequestError) {
                 throw new DBException(error, `Error buscando usuario por ID: ${userId}`);
             }
             throw error;
@@ -57,7 +59,6 @@ export class UserRepository {
 
     /**
      * @description Busca un rol por su nombre.
-     * @param name Nombre del rol (ej: 'customer').
      */
     public async findRoleByName(name: string): Promise<Role | null> {
         try {
@@ -67,7 +68,7 @@ export class UserRepository {
             } else if (name.toUpperCase() === 'SUPPORT') {
                 role = ROLE_TYPE.SUPPORT;
             } else {
-                    role = ROLE_TYPE.CUSTOMER;
+                role = ROLE_TYPE.CUSTOMER;
             }
             return await this.prisma.role.findUnique({
                 where: { name: role },
@@ -82,9 +83,6 @@ export class UserRepository {
 
     /**
      * @description Crea un nuevo usuario.
-     * @param data Datos del nuevo usuario.
-     * @param passwordHash El hash de la contraseña (ya encriptado).
-     * @param defaultRoleId El ID del rol por defecto ('customer').
      */
     public async createUser(userDomain: UserDomain, tx: Prisma.TransactionClient): Promise<User> {
         try {
@@ -112,12 +110,13 @@ export class UserRepository {
                 throw new DBException(error, `Error al crear el usuario: ${userDomain.email}`);
             } else if (error instanceof Prisma.PrismaClientValidationError) {
                 throw new DBException(error, `Error al validar los datos: ${userDomain.email}`);
-            } else if(error instanceof Prisma.PrismaClientInitializationError || error instanceof Prisma.PrismaClientRustPanicError ||
+            } else if (
+                error instanceof Prisma.PrismaClientInitializationError ||
+                error instanceof Prisma.PrismaClientRustPanicError ||
                 error instanceof Prisma.PrismaClientUnknownRequestError
             ) {
-                 throw new DBException(error, `Error desconocido al crear un: ${userDomain.email}`);
+                throw new DBException(error, `Error desconocido al crear un: ${userDomain.email}`);
             }
-            
             throw error;
         }
     }
@@ -125,10 +124,9 @@ export class UserRepository {
     public async updateUser(userData: UserDomain, tx: Prisma.TransactionClient): Promise<User> {
         try {
             let roleChange: ROLE_TYPE = ROLE_TYPE.CUSTOMER;
-            // if (userData.role.name.toUpperCase() === 'ADMINISTRATOR') {
-            //     role = ROLE_TYPE.SUPPORT;
-            // } else 
-            if (userData.role.name.toUpperCase() === 'SUPPORT') {
+            if (userData.role.name.toUpperCase() === 'ADMINISTRATOR') {
+                roleChange = ROLE_TYPE.ADMINISTRATOR;
+            } else if (userData.role.name.toUpperCase() === 'SUPPORT') {
                 roleChange = ROLE_TYPE.SUPPORT;
             } else {
                 roleChange = ROLE_TYPE.CUSTOMER;
@@ -153,15 +151,54 @@ export class UserRepository {
             return user;
         } catch (error) {
             if (error instanceof Prisma.PrismaClientKnownRequestError) {
-                throw new DBException(error, `Error al crear el usuario: ${userData.email}`);
+                throw new DBException(error, `Error al actualizar el usuario: ${userData.email}`);
             }
             throw error;
         }
     }
-    
+
+    /**
+     * @description Actualiza el perfil propio del usuario autenticado (`PATCH /api/v1/users/me`).
+     */
+    public async updateMyProfile(
+        userId: string,
+        data: UpdateMyProfileDbInput,
+        tx?: Prisma.TransactionClient
+    ): Promise<User & { role: Role }> {
+        const client = tx ?? this.prisma;
+        try {
+            const updatePayload: Prisma.UserUpdateInput = {};
+            if (typeof data.fullName === 'string') {
+                updatePayload.fullName = data.fullName;
+            }
+            if (data.birthDate instanceof Date) {
+                updatePayload.birthDate = data.birthDate;
+            }
+            if (typeof data.profileImageUrl === 'string') {
+                updatePayload.profileImageUrl = data.profileImageUrl;
+            }
+            if (typeof data.passwordHash === 'string' && data.passwordHash.length > 0) {
+                updatePayload.password = data.passwordHash;
+                updatePayload.loginAttempts = 0;
+                updatePayload.isAccountLocked = false;
+                updatePayload.lockUntil = null;
+            }
+
+            return await client.user.update({
+                where: { id: userId },
+                data: updatePayload,
+                include: { role: true },
+            });
+        } catch (error) {
+            if (error instanceof Prisma.PrismaClientKnownRequestError) {
+                throw new DBException(error, `Error actualizando el perfil del usuario: ${userId}`);
+            }
+            throw error;
+        }
+    }
+
     /**
      * @description Actualiza la hora del último login y resetea los intentos fallidos a cero.
-     * @param userId UUID del usuario.
      */
     public async updateLastLoginAndResetAttempts(userId: string): Promise<void> {
         try {
@@ -184,10 +221,6 @@ export class UserRepository {
 
     /**
      * @description Actualiza los intentos de login, la hora del último intento, y el estado de bloqueo.
-     * (Usado en caso de login fallido).
-     * @param userId UUID del usuario.
-     * @param attempts Número actual de intentos.
-     * @param lockUntil Fecha de bloqueo (si aplica, null si no está bloqueado).
      */
     public async updateLoginAttempts(userId: string, attempts: number, lockUntil: Date | null): Promise<void> {
         try {
@@ -210,7 +243,6 @@ export class UserRepository {
     
     /**
      * @description Registra la hora de la última salida de sesión (logout).
-     * @param userId UUID del usuario.
      */
     public async updateLastLogout(userId: string, tx: Prisma.TransactionClient): Promise<void> {
         try {
@@ -221,7 +253,7 @@ export class UserRepository {
                 },
             });
         } catch (error) {
-             if (error instanceof Prisma.PrismaClientKnownRequestError) {
+            if (error instanceof Prisma.PrismaClientKnownRequestError) {
                 throw new DBException(error, `Error registrando la salida de sesión para: ${userId}`);
             }
             throw error;
@@ -230,9 +262,6 @@ export class UserRepository {
 
     /**
      * @description Cambia la contraseña de un usuario.
-     * Requerimiento: Modificar la contraseña y la columna de última modificación del usuario.
-     * @param userId UUID del usuario.
-     * @param newPasswordHash El hash de la nueva contraseña.
      */
     public async changePassword(userId: string, newPasswordHash: string, tx: Prisma.TransactionClient): Promise<void> {
         try {
@@ -255,7 +284,6 @@ export class UserRepository {
 
     /**
      * @description Marca el correo del usuario como validado.
-     * @param userId UUID del usuario.
      */
     public async validateEmail(userId: string, tx: Prisma.TransactionClient): Promise<void> {
         try {
@@ -284,12 +312,13 @@ export class UserRepository {
                 this.prisma.user.findMany({
                     skip,
                     take,
-                    orderBy: order ? order : '',
-                    where: filter ? filter : '',
+                    orderBy: order ? order : undefined,
+                    where: filter ? filter : undefined,
+                    include: { role: true },
                 }),
                 this.prisma.user.count({ where: filter })
             ]);
-            return [data, total]
+            return [data, total];
         } catch(error) {
             if (error instanceof Prisma.PrismaClientKnownRequestError) {
                 throw new DBException(error, `Error al paginar usuarios.`);
@@ -299,20 +328,17 @@ export class UserRepository {
     }
 
     /**
-     * @description Borrar fisicamente al usuario, pero cambiando las partes importantes por cosas genericas
-     * @param userId UUID del usuario que se desea borrar
-     * @param tx Transaccion de para hacer rollback si sucede un problema
-     * @returns UUID del usuario eliminado de los datos.
+     * @description Borrado lógico del usuario anonimizando sus campos principales.
      */
     public async deleteUser(userId: string, tx: Prisma.TransactionClient): Promise<string> {
         try {
-            tx.user.update({
-                where:{ id:userId },
-                data:{
-                    fullName:'Delete',
-                    email: userId,
-                    password: 'Delete',
-                    birthDate: '1900/01/01',
+            await tx.user.update({
+                where: { id: userId },
+                data: {
+                    fullName: 'Deleted User',
+                    email: `deleted_${userId}@deleted.local`,
+                    password: 'Deleted',
+                    birthDate: new Date('1900-01-01T00:00:00.000Z'),
                     isAccountLocked: true,
                     isDeleted: true,
                 }
@@ -320,7 +346,7 @@ export class UserRepository {
             return userId;
         } catch (error) {
             if (error instanceof Prisma.PrismaClientKnownRequestError) {
-                throw new DBException(error, `Error al paginar usuarios.`);
+                throw new DBException(error, `Error al eliminar usuario.`);
             }
             throw error; 
         }

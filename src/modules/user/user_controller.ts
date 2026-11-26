@@ -2,17 +2,12 @@ import { Request, Response } from 'express';
 import { UserService } from './user_service';
 import { SuccessResponse } from '../../core/model/success';
 import { SUCCESS_MESSAGES, SUCCESS_CODES } from '../../core/const/sucess_message';
-// import { AuthLoginBody, AuthResponse } from './auth_model';
-import { AccessTokenPayload } from '../../core/config/jwt_manage';
-import { uploadMiddleware } from '../../core/config/multer_manage'; // Importar Multer
 import { UserApi } from './user_model';
-import { User } from '@prisma/client';
-import { Filter, Paginate } from '../../core/config/filter_order_adapter';
+import { Paginate } from '../../core/config/filter_order_adapter';
 import { AppException } from '../../core/exception/app_exception';
 
 /**
- * @description Controlador para manejar las peticiones HTTP relacionadas con la autenticación.
- * Llama a la lógica de negocio en AuthService y maneja la respuesta HTTP.
+ * @description Controlador para manejar las peticiones HTTP relacionadas con usuarios y perfil propio (`/me`).
  */
 export class UserController {
     private userService: UserService;
@@ -20,6 +15,45 @@ export class UserController {
     constructor() {
         this.userService = new UserService();
     }
+
+    /**
+     * @description Obtiene el perfil del usuario autenticado (`GET /api/v1/users/me`).
+     */
+    public getMe = async (req: Request, res: Response): Promise<void> => {
+        const userId = req.user?.sub;
+        if (!userId) {
+            throw new AppException('JWT_INVALID');
+        }
+
+        const profile = await this.userService.getMyProfile(userId);
+        const response = new SuccessResponse(
+            profile,
+            SUCCESS_MESSAGES.USER_GET_SUCCESS,
+            SUCCESS_CODES.OK
+        );
+
+        res.status(response.httpCode).json(response.body);
+    };
+
+    /**
+     * @description Actualiza el perfil del usuario autenticado (`PATCH /api/v1/users/me`).
+     */
+    public updateMe = async (req: Request, res: Response): Promise<void> => {
+        const userId = req.user?.sub;
+        const sessionId = req.user?.sessionId;
+        if (!userId || !sessionId) {
+            throw new AppException('JWT_INVALID');
+        }
+
+        const updated = await this.userService.updateMyProfile(userId, sessionId, req.body);
+        const response = new SuccessResponse(
+            updated,
+            SUCCESS_MESSAGES.USER_UPDATED,
+            SUCCESS_CODES.OK
+        );
+
+        res.status(response.httpCode).json(response.body);
+    };
 
     public create = async (req: Request, res: Response): Promise<void> => {
         await this.userService.create(req.body, req.file, req.headers.authorization?.split(' ')[1] || '');
@@ -35,12 +69,12 @@ export class UserController {
     public update = async (req: Request, res: Response): Promise<void> => {
         const accessToken = req.headers.authorization?.split(' ')[1] || '';
         
-        await this.userService.update(req.body, accessToken);
+        const updatedUser = await this.userService.update(req.body, accessToken);
 
         const response = new SuccessResponse(
-            null,
-            SUCCESS_MESSAGES.USER_CREATION_SUCCESS,
-            SUCCESS_CODES.CREATED
+            updatedUser,
+            SUCCESS_MESSAGES.USER_UPDATED,
+            SUCCESS_CODES.OK
         );
         res.status(response.httpCode).json(response.body);
     };
@@ -54,7 +88,7 @@ export class UserController {
         const response: SuccessResponse<UserApi> = await this.userService.getUserById(uuid, accessToken);
 
         res.status(response.httpCode).json(response);
-    }
+    };
 
     public deleteUser = async (req: Request, res: Response): Promise<void> => {
         const accessToken = req.headers.authorization?.split(' ')[1] || '';
@@ -63,15 +97,15 @@ export class UserController {
             throw new AppException('INVALID_FORMAT');
         }
 
-        const uuidDelete:string = await this.userService.deleteUser(uuid, accessToken);
+        const uuidDelete: string = await this.userService.deleteUser(uuid, accessToken);
 
-        const response:SuccessResponse<string> = new SuccessResponse<string>(
+        const response: SuccessResponse<string> = new SuccessResponse<string>(
             uuidDelete,
             SUCCESS_MESSAGES.USER_DELETED,
-            SUCCESS_CODES.CREATED
+            SUCCESS_CODES.OK
         );
-        res.status(response.httpCode).json(response);
-    }
+        res.status(response.httpCode).json(response.body);
+    };
 
     public paginateUsers = async (req: Request, res: Response): Promise<void> => {
         const accessToken = req.headers.authorization?.split(' ')[1] || '';
@@ -85,5 +119,5 @@ export class UserController {
             paginate.orderBy
         );
         res.status(response.httpCode).json(response);
-    }
+    };
 }

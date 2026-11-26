@@ -300,6 +300,38 @@ export class JwtManage {
         };
     }
 
+    /**
+     * Decodifica un token (incluso si ya expiró) verificando firma con ignoreExpiration
+     * para permitir cierre de sesión limpio.
+     */
+    public static decodeTokenPayloadUnsafe(token: string): {
+        sub?: string;
+        sessionId?: string;
+        jti?: string;
+        exp?: number;
+    } | null {
+        try {
+            JwtManage.validateSecrets();
+            const verified = jwt.verify(token, JwtManage.SECRET_KEY, {
+                audience: JwtManage.AUDIENCE,
+                issuer: JwtManage.ISSUER,
+                algorithms: ['HS256'],
+                ignoreExpiration: true,
+            });
+            if (!verified || typeof verified === 'string') {
+                return null;
+            }
+            return {
+                sub: typeof verified.sub === 'string' ? verified.sub : undefined,
+                sessionId: typeof verified.sessionId === 'string' ? verified.sessionId : undefined,
+                jti: typeof verified.jti === 'string' ? verified.jti : undefined,
+                exp: typeof verified.exp === 'number' ? verified.exp : undefined,
+            };
+        } catch {
+            return null;
+        }
+    }
+
     public static getExpiredAtFromToken(token: string): Date | undefined {
         const decoded = jwt.decode(token);
         if (!decoded || typeof decoded === 'string') {
