@@ -5,8 +5,7 @@ export const validateAISuggest = [
     body('contextoCodigo')
         .isString()
         .withMessage('El contexto de código debe ser una cadena de texto.')
-        .notEmpty()
-        .withMessage('El contexto de código es requerido.'),
+        .custom((val) => typeof val === 'string'),
     body('lenguaje')
         .notEmpty()
         .withMessage('El lenguaje es requerido.')

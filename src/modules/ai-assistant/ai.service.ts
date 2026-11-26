@@ -3,12 +3,15 @@ import { Readable } from 'stream';
 import { SugerenciaIA } from '@prisma/client';
 import { AIRepository } from './ai.repository';
 import { AppException } from '../../core/exception/app_exception';
+import { LoggerManage } from '../../core/config/logger';
 
 export type SupportedAILanguage = 'html' | 'css' | 'javascript';
 export type AIProviderType = 'ollama' | 'openai' | 'gemini';
 
-export const OLLAMA_DEFAULT_URL = 'http://localhost:11434/api/generate';
+export const OLLAMA_DEFAULT_BASE_URL = 'http://host.docker.internal:11434';
+export const OLLAMA_DEFAULT_URL = `${OLLAMA_DEFAULT_BASE_URL}/api/generate`;
 export const OLLAMA_DEFAULT_MODEL = 'qwen2.5-coder:7b';
+export const OLLAMA_DEFAULT_TIMEOUT_MS = 120000;
 
 export interface AISuggestRequestDto {
     contextoCodigo: string;
@@ -37,18 +40,18 @@ export class AIService {
             dto.promptUsuario?.trim() ||
             `Optimiza y completa el siguiente código ${dto.lenguaje.toUpperCase()} siguiendo buenas prácticas.`;
 
+        const codeSnippet = dto.contextoCodigo?.trim() || `<!-- Archivo ${dto.lenguaje} vacío -->`;
+
         return [
             `Eres un asistente experto en desarrollo web (${dto.lenguaje.toUpperCase()}).`,
             `Instrucción del usuario: ${userInstruction}`,
-            `Contexto de código actual:\n\`\`\`${dto.lenguaje}\n${dto.contextoCodigo}\n\`\`\``,
+            `Contexto de código actual:\n\`\`\`${dto.lenguaje}\n${codeSnippet}\n\`\`\``,
             `Devuelve únicamente el código ${dto.lenguaje.toUpperCase()} resultante listo para ejecutarse.`,
         ].join('\n\n');
     }
 
     /**
      * Determina automáticamente el proveedor de IA activo según las variables de entorno.
-     * Si se detecta OPENAI_API_KEY o GEMINI_API_KEY, conmuta al proveedor externo correspondiente;
-     * de lo contrario, utiliza el servidor local de Ollama.
      */
     public resolveProvider(): AIProviderType {
         if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 0) {
@@ -61,10 +64,10 @@ export class AIService {
     }
 
     /**
-     * Procesa un stream NDJSON o respuesta de Ollama (`http://localhost:11434/api/generate`)
-     * concatenando cada fragmento `response` hasta recibir `done: true`.
+     * Extrae el texto generado por Ollama ya sea desde un objeto JSON (`stream: false`),
+     * `/api/generate` (`response`), `/api/chat` (`message.content`) o un stream NDJSON.
      */
-    private async consumeOllamaStream(streamOrData: unknown): Promise<string> {
+    private async extractOllamaResponseText(streamOrData: unknown): Promise<string> {
         if (!streamOrData) {
             return '';
         }
@@ -107,8 +110,14 @@ export class AIService {
             if (typeof payload.response === 'string') {
                 return payload.response;
             }
+            if (typeof payload.message?.content === 'string') {
+                return payload.message.content;
+            }
             if (typeof payload.suggestion === 'string') {
                 return payload.suggestion;
+            }
+            if (typeof payload.sugerencia === 'string') {
+                return payload.sugerencia;
             }
             if (Array.isArray(payload.choices) && payload.choices[0]?.message?.content) {
                 return String(payload.choices[0].message.content);
@@ -148,6 +157,9 @@ export class AIService {
             if (typeof parsed.response === 'string') {
                 return parsed.response;
             }
+            if (typeof parsed.message?.content === 'string') {
+                return parsed.message.content;
+            }
             if (parsed.choices?.[0]?.delta?.content) {
                 return String(parsed.choices[0].delta.content);
             }
@@ -155,36 +167,49 @@ export class AIService {
                 return String(parsed.choices[0].message.content);
             }
         } catch {
-            // Ignorar fragmentos JSON incompletos en el stream
+            // Ignorar fragmentos JSON incompletos
         }
         return '';
     }
 
     /**
-     * Envía una petición HTTP POST al servidor local de Ollama (`http://localhost:11434/api/generate`)
-     * utilizando el modelo `qwen2.5-coder:7b` y procesando el stream de respuesta.
+     * Limpia bloques markdown ```html ... ``` si el modelo envuelve el código en fences,
+     * preservando el código limpio listo para el editor.
+     */
+    private stripCodeFences(rawText: string): string {
+        const trimmed = rawText.trim();
+        const fenceMatch = trimmed.match(/^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/);
+        if (fenceMatch && fenceMatch[1]) {
+            return fenceMatch[1].trim();
+        }
+        return trimmed;
+    }
+
+    /**
+     * Envía la petición HTTP POST a Ollama usando `process.env.OLLAMA_BASE_URL || 'http://host.docker.internal:11434'`
+     * (nunca localhost dentro de Docker), modelo `qwen2.5-coder:7b`, `stream: false` y timeout de `120000` ms.
      */
     private async requestOllamaSuggestion(fullPrompt: string): Promise<string> {
-        const apiUrl = process.env.OLLAMA_API_URL || process.env.AI_API_URL || OLLAMA_DEFAULT_URL;
-        const model = process.env.OLLAMA_MODEL || process.env.AI_MODEL || OLLAMA_DEFAULT_MODEL;
+        const baseUrl = (process.env.OLLAMA_BASE_URL || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '');
+        const apiUrl = `${baseUrl}/api/generate`;
+        const model = process.env.OLLAMA_MODEL || OLLAMA_DEFAULT_MODEL;
 
         const response = await axios.post(
             apiUrl,
             {
                 model,
                 prompt: fullPrompt,
-                stream: true,
+                stream: false,
             },
             {
                 headers: {
                     'Content-Type': 'application/json',
                 },
-                responseType: 'stream',
-                timeout: Number(process.env.AI_REQUEST_TIMEOUT_MS || 30000),
+                timeout: OLLAMA_DEFAULT_TIMEOUT_MS,
             }
         );
 
-        return await this.consumeOllamaStream(response.data);
+        return await this.extractOllamaResponseText(response.data);
     }
 
     /**
@@ -211,7 +236,7 @@ export class AIService {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${apiKey}`,
                 },
-                timeout: Number(process.env.AI_REQUEST_TIMEOUT_MS || 30000),
+                timeout: OLLAMA_DEFAULT_TIMEOUT_MS,
             }
         );
 
@@ -245,7 +270,7 @@ export class AIService {
                     'Content-Type': 'application/json',
                     'x-goog-api-key': apiKey,
                 },
-                timeout: Number(process.env.AI_REQUEST_TIMEOUT_MS || 30000),
+                timeout: OLLAMA_DEFAULT_TIMEOUT_MS,
             }
         );
 
@@ -257,9 +282,9 @@ export class AIService {
     }
 
     /**
-     * Solicita sugerencia de código al proveedor de IA configurado (por defecto Ollama local con `qwen2.5-coder:7b`,
-     * o intercambiable dinámicamente si existe OPENAI_API_KEY o GEMINI_API_KEY en el entorno),
-     * procesa el stream de respuesta, persiste en SugerenciaIA y lo envía de regreso al frontend.
+     * Solicita sugerencia de código al proveedor de IA configurado (Ollama en host.docker.internal:11434 con qwen2.5-coder:7b),
+     * captura errores de Axios/Ollama registrando el detalle completo (`status`, `data`, `message`) con Winston,
+     * persiste en SugerenciaIA y devuelve la respuesta al cliente.
      */
     public async generateSuggestion(dto: AISuggestRequestDto, usuarioId: string): Promise<AISuggestResponseDto> {
         if (!usuarioId) {
@@ -285,13 +310,51 @@ export class AIService {
             } else {
                 aiGeneratedText = await this.requestOllamaSuggestion(fullPrompt);
             }
-        } catch {
-            throw new AppException('AI_SERVICE_ERROR');
+        } catch (error: unknown) {
+            const isAxiosErr = axios.isAxiosError(error);
+            const errStatus = isAxiosErr ? error.response?.status : undefined;
+            const errData = isAxiosErr ? error.response?.data : undefined;
+            const errMessage = error instanceof Error ? error.message : String(error);
+            const ollamaBaseUrl = process.env.OLLAMA_BASE_URL || OLLAMA_DEFAULT_BASE_URL;
+
+            LoggerManage.error('Error al comunicarse con el servicio de Inteligencia Artificial (Ollama/API)', {
+                provider,
+                ollamaBaseUrl,
+                model: OLLAMA_DEFAULT_MODEL,
+                status: errStatus,
+                data: typeof errData === 'object' ? JSON.stringify(errData) : errData,
+                message: errMessage,
+            });
+
+            const detailMsg =
+                (typeof errData === 'object' && errData !== null && 'error' in errData
+                    ? String((errData as Record<string, unknown>).error)
+                    : undefined) ||
+                errMessage ||
+                'Error al procesar la sugerencia con el servicio de Inteligencia Artificial.';
+
+            throw new AppException(
+                'AI_SERVICE_ERROR',
+                {
+                    status: errStatus,
+                    data: errData,
+                    message: errMessage,
+                },
+                `Error del servicio de IA (${OLLAMA_DEFAULT_MODEL}): ${detailMsg}`
+            );
         }
 
-        const cleanedText = aiGeneratedText.trim();
+        const cleanedText = this.stripCodeFences(aiGeneratedText);
         if (!cleanedText) {
-            throw new AppException('AI_SERVICE_ERROR');
+            LoggerManage.error('El modelo de IA devolvió una respuesta vacía', {
+                provider,
+                model: OLLAMA_DEFAULT_MODEL,
+            });
+            throw new AppException(
+                'AI_SERVICE_ERROR',
+                null,
+                `El modelo ${OLLAMA_DEFAULT_MODEL} devolvió una respuesta vacía.`
+            );
         }
 
         const sesionId = await this.aiRepository.resolveSessionId(usuarioId, dto.sesionId);
