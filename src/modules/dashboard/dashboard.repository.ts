@@ -57,49 +57,67 @@ export class DashboardRepository {
         };
     }
 
+    /**
+     * Obtiene únicamente las sesiones activas donde el usuario sea propietario
+     * O tenga un registro existente en ParticipanteSesion.
+     */
     public async getUserSessions(userId: string): Promise<{
         totalOwned: number;
         totalParticipating: number;
         sessions: UserSessionSummary[];
     }> {
-        const [totalOwned, participations] = await Promise.all([
+        const [totalOwned, userSessions] = await Promise.all([
             this.db.sesionColaborativa.count({
-                where: { propietarioId: userId },
+                where: {
+                    propietarioId: userId,
+                    estado: EstadoSesion.ACTIVA,
+                },
             }),
-            this.db.participanteSesion.findMany({
-                where: { usuarioId: userId },
-                include: {
-                    sesion: {
-                        include: {
-                            _count: {
-                                select: {
-                                    participantes: {
-                                        where: { activo: true },
-                                    },
+            this.db.sesionColaborativa.findMany({
+                where: {
+                    estado: EstadoSesion.ACTIVA,
+                    OR: [
+                        { propietarioId: userId },
+                        {
+                            participantes: {
+                                some: {
+                                    usuarioId: userId,
                                 },
+                            },
+                        },
+                    ],
+                },
+                include: {
+                    participantes: {
+                        where: { usuarioId: userId },
+                        select: { rol: true },
+                    },
+                    _count: {
+                        select: {
+                            participantes: {
+                                where: { activo: true },
                             },
                         },
                     },
                 },
                 orderBy: { updatedAt: 'desc' },
-                take: 10,
             }),
         ]);
 
-        const sessions: UserSessionSummary[] = participations.map((p) => ({
-            id: p.sesion.id,
-            nombre: p.sesion.nombre,
-            descripcion: p.sesion.descripcion,
-            estado: p.sesion.estado,
-            rol: p.rol,
-            createdAt: p.sesion.createdAt,
-            updatedAt: p.sesion.updatedAt,
-            activeParticipantsCount: p.sesion._count.participantes,
+        const sessions: UserSessionSummary[] = userSessions.slice(0, 10).map((s) => ({
+            id: s.id,
+            nombre: s.nombre,
+            descripcion: s.descripcion,
+            estado: s.estado,
+            rol: s.propietarioId === userId ? 'PROPIETARIO' : s.participantes[0]?.rol || 'COLABORADOR',
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            activeParticipantsCount: s._count.participantes,
         }));
 
         return {
             totalOwned,
-            totalParticipating: participations.length,
+            totalParticipating: userSessions.length,
             sessions,
         };
     }

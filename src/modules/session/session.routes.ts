@@ -13,13 +13,25 @@ const sessionController: SessionController = new SessionController();
 
 /**
  * @route GET /api/v1/sessions
- * @desc Lista las sesiones colaborativas activas donde el usuario autenticado es propietario o participante
+ * @desc Lista las sesiones colaborativas activas donde el usuario autenticado es propietario o tiene registro en ParticipanteSesion
  * @access Private (Requiere JWT)
  */
 router.get(
     '/',
     asyncWrapper(AuthMiddleware.validateToken),
     asyncWrapper(sessionController.listSessions)
+);
+
+/**
+ * @route GET /api/v1/sessions/:id
+ * @desc Obtiene el detalle de una sesión validando que el usuario sea propietario o tenga un registro existente en ParticipanteSesion
+ * @access Private (Requiere JWT)
+ */
+router.get(
+    '/:id',
+    asyncWrapper(AuthMiddleware.validateToken),
+    validateJoinSession,
+    asyncWrapper(sessionController.getSessionById)
 );
 
 /**
@@ -36,7 +48,7 @@ router.post(
 
 /**
  * @route POST /api/v1/sessions/:id/join
- * @desc Une al usuario autenticado a una sesión colaborativa existente (máx 4 usuarios activos)
+ * @desc Une al usuario autenticado a una sesión colaborativa existente mediante su UUID (máx 4 usuarios activos)
  * @access Private (Requiere JWT)
  */
 router.post(
@@ -48,8 +60,8 @@ router.post(
 
 /**
  * @route DELETE /api/v1/sessions/:id/participants/:userId
- * @desc Expulsa a un participante de la sesión colaborativa (Solo Propietario)
- * @access Private (Requiere JWT - Solo Propietario)
+ * @desc Expulsa a un participante (Propietario) o permite a un colaborador salir voluntariamente de la sesión
+ * @access Private (Requiere JWT)
  */
 router.delete(
     '/:id/participants/:userId',

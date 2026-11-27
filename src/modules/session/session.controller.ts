@@ -13,7 +13,7 @@ export class SessionController {
 
     /**
      * Handler para listar las sesiones colaborativas activas donde el usuario autenticado
-     * es propietario o participante (GET /api/v1/sessions).
+     * es propietario o tiene un registro existente en ParticipanteSesion (GET /api/v1/sessions).
      */
     public listSessions = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
         try {
@@ -26,6 +26,32 @@ export class SessionController {
 
             const response = new SuccessResponse(
                 sessions,
+                SUCCESS_MESSAGES.DATA_FETCHED,
+                SUCCESS_CODES.OK
+            );
+
+            res.status(response.httpCode).json(response.body);
+        } catch (error) {
+            next(error);
+        }
+    };
+
+    /**
+     * Handler para obtener el detalle de una sesión colaborativa (GET /api/v1/sessions/:id)
+     * validando que el usuario autenticado sea propietario o tenga membresía activa en ParticipanteSesion (403 si no pertenece).
+     */
+    public getSessionById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+        try {
+            const userId = req.user?.sub;
+            if (!userId) {
+                throw new AppException('JWT_INVALID');
+            }
+
+            const sessionId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+            const sessionDetails = await this.sessionService.getSessionDetailsForMember(sessionId, userId);
+
+            const response = new SuccessResponse(
+                sessionDetails,
                 SUCCESS_MESSAGES.DATA_FETCHED,
                 SUCCESS_CODES.OK
             );
@@ -63,7 +89,8 @@ export class SessionController {
     };
 
     /**
-     * Handler para expulsar a un participante de la sesión colaborativa (DELETE /api/v1/sessions/:id/participants/:userId).
+     * Handler para expulsar a un participante o salir voluntariamente de la sesión colaborativa
+     * (DELETE /api/v1/sessions/:id/participants/:userId).
      */
     public kickParticipant = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
         try {
@@ -122,7 +149,7 @@ export class SessionController {
     };
 
     /**
-     * Handler para unirse a una sesión colaborativa existente (POST /api/v1/sessions/:id/join).
+     * Handler para unirse a una sesión colaborativa existente mediante su UUID (POST /api/v1/sessions/:id/join).
      * Valida el límite de 4 usuarios activos y devuelve 200 OK con la lista de participantes.
      */
     public joinSession = async (req: Request, res: Response, next: NextFunction): Promise<void> => {

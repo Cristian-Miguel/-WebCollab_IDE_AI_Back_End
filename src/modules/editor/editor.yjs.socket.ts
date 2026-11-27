@@ -14,6 +14,8 @@ export const YDOC_MEMORY_GRACE_PERIOD_MS = 5 * 60 * 1000; // 5 minutos de period
 interface WsClient {
     readyState: number;
     isAlive?: boolean;
+    userId?: string;
+    sessionId?: string;
     send(data: Uint8Array | string): void;
     ping?(data?: any, mask?: boolean, cb?: (err: Error) => void): void;
     terminate?(): void;
@@ -56,6 +58,7 @@ const MESSAGE_AWARENESS = 1;
  * - Mantiene cada Y.Doc en memoria con un periodo de gracia de 5 minutos después de desconectarse el último cliente
  *   antes de liberarlo de RAM, conservando el guardado en PostgreSQL y Redis por debounce de 5 segundos y al desconectar el último cliente.
  * - Persiste y restaura el estado binario CRDT en Redis (`yjs:state:<sessionId>`) para evitar rehidrataciones desde texto plano.
+ * - Valida que el usuario sea propietario o tenga membresía activa en `ParticipanteSesion`, y permite cerrar su conexión al ser expulsado o salir.
  */
 export class EditorYjsSocket {
     private wss: WsServer;
@@ -83,6 +86,55 @@ export class EditorYjsSocket {
 
     public static getSessionYDoc(sessionId: string): Y.Doc | undefined {
         return EditorYjsSocket.docs.get(sessionId);
+    }
+
+    /**
+     * Cierra todas las conexiones WebSocket activas en /yjs-ws para un usuario específico en una sesión
+     * (invocado cuando el usuario es expulsado o sale voluntariamente de la sesión).
+     */
+    public static disconnectUserFromSession(sessionId: string, targetUserId: string): void {
+        const roomClients = EditorYjsSocket.roomConnections.get(sessionId);
+        if (!roomClients) {
+            return;
+        }
+
+        for (const ws of Array.from(roomClients)) {
+            if (ws.userId === targetUserId) {
+                EditorYjsSocket.stopClientHeartbeat(ws);
+                roomClients.delete(ws);
+                try {
+                    ws.close(4003, 'FORBIDDEN_NOT_PARTICIPANT');
+                } catch {
+                    // ignore
+                }
+            }
+        }
+
+        if (roomClients.size === 0) {
+            EditorYjsSocket.roomConnections.delete(sessionId);
+        }
+    }
+
+    /**
+     * Cierra todas las conexiones WebSocket activas en /yjs-ws para una sesión completa
+     * (invocado cuando el propietario elimina/cierra la sesión).
+     */
+    public static disconnectAllFromSession(sessionId: string): void {
+        const roomClients = EditorYjsSocket.roomConnections.get(sessionId);
+        if (!roomClients) {
+            return;
+        }
+
+        for (const ws of Array.from(roomClients)) {
+            EditorYjsSocket.stopClientHeartbeat(ws);
+            try {
+                ws.close(4004, 'SESSION_CLOSED');
+            } catch {
+                // ignore
+            }
+        }
+
+        EditorYjsSocket.roomConnections.delete(sessionId);
     }
 
     private static cancelDocCleanupTimer(sessionId: string): void {
@@ -226,35 +278,47 @@ export class EditorYjsSocket {
                 }
 
                 const session = await this.sessionRepository.findById(sessionId);
-                if (!session) {
+                if (!session || session.estado !== 'ACTIVA') {
                     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
                     socket.destroy();
                     return;
                 }
 
+                // Validar membresía: el usuario debe ser el propietario o existir en ParticipanteSesion
+                if (!userId) {
+                    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"NOT_A_PARTICIPANT"}');
+                    socket.destroy();
+                    return;
+                }
+
+                const isOwner = session.propietarioId === userId;
+                const participant = await this.sessionRepository.findParticipant(sessionId, userId);
+
+                if (!isOwner && !participant) {
+                    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"NOT_A_PARTICIPANT"}');
+                    socket.destroy();
+                    return;
+                }
+
                 const currentConnections = EditorYjsSocket.roomConnections.get(sessionId) ?? new Set<WsClient>();
-                if (currentConnections.size >= MAX_ACTIVE_PARTICIPANTS) {
+                const alreadyConnectedForUser = Array.from(currentConnections).some((c) => c.userId === userId);
+                if (currentConnections.size >= MAX_ACTIVE_PARTICIPANTS && !alreadyConnectedForUser) {
                     socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"SESSION_FULL"}');
                     socket.destroy();
                     return;
                 }
 
                 const activeCountInDb = await this.sessionRepository.countActiveParticipants(sessionId);
-                if (userId) {
-                    const participant = await this.sessionRepository.findParticipant(sessionId, userId);
-                    const isAlreadyActive = Boolean(participant?.activo);
-                    if ((!isAlreadyActive && activeCountInDb >= MAX_ACTIVE_PARTICIPANTS) || activeCountInDb > MAX_ACTIVE_PARTICIPANTS) {
-                        socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"SESSION_FULL"}');
-                        socket.destroy();
-                        return;
-                    }
-                } else if (activeCountInDb >= MAX_ACTIVE_PARTICIPANTS) {
+                const isAlreadyActive = Boolean(participant?.activo);
+                if ((!isAlreadyActive && activeCountInDb >= MAX_ACTIVE_PARTICIPANTS) || activeCountInDb > MAX_ACTIVE_PARTICIPANTS) {
                     socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"SESSION_FULL"}');
                     socket.destroy();
                     return;
                 }
 
                 this.wss.handleUpgrade(req, socket, head, (ws) => {
+                    ws.userId = userId;
+                    ws.sessionId = sessionId;
                     void this.handleConnection(ws, sessionId);
                 });
             } catch {

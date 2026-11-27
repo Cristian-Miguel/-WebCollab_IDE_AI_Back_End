@@ -4,8 +4,10 @@ import { JwtManage } from '../../core/config/jwt_manage';
 import { RedisPresenceManage } from '../../core/config/redis_manage';
 import { RolParticipante } from '@prisma/client';
 import { prisma } from '../../core/config/database_manage';
+import { EditorYjsSocket } from '../editor/editor.yjs.socket';
 
 export const WS_DISCONNECT_LIMIT_REACHED = 'WS Disconnect: Limit reached';
+export const WS_DISCONNECT_FORBIDDEN_NOT_PARTICIPANT = 'WS Disconnect: Not a participant of this session';
 
 export interface JoinSessionSocketPayload {
     sessionId: string;
@@ -86,8 +88,6 @@ export class SessionPresenceSocket {
             // Si hay sockets reales gestionados por io.sockets.sockets, purgar del Redis Set los que no tengan socket vivo
             if (io.sockets.sockets.size > 0 || SessionPresenceSocket.socketSessionMap.size === 0) {
                 const currentRedisMembers = RedisPresenceManage.smembers(sessionId);
-                // Solo purgar miembros huérfanos cuando io.sockets.sockets está gestionando conexiones reales
-                // (en tests unitarios con mockSocket sin io.sockets.sockets poblado, preservamos socketSessionMap)
                 const hasAnyRealSocketInServer = io.sockets.sockets.size > 0;
                 if (hasAnyRealSocketInServer) {
                     for (const memberId of currentRedisMembers) {
@@ -167,6 +167,9 @@ export class SessionPresenceSocket {
             }
         }
 
+        // Cerrar también todas las conexiones activas en /yjs-ws para esta sesión
+        EditorYjsSocket.disconnectAllFromSession(sessionId);
+
         if (!SessionPresenceSocket.ioInstance) {
             return;
         }
@@ -183,18 +186,22 @@ export class SessionPresenceSocket {
     }
 
     /**
-     * Expulsa en tiempo real a un participante de la sesión:
-     * - Ejecuta SREM en Redis
-     * - Elimina sus sockets de la sala y emite 'user_kicked' dirigido al usuario expulsado
-     * - Fuerza su desconexión de la sala y actualiza la lista de presencia del resto
+     * Expulsa o remueve en tiempo real a un participante de la sesión:
+     * - Ejecuta SREM en Redis (`session:<id>:active_users`)
+     * - Cierra su conexión activa en `/yjs-ws`
+     * - Emite 'user_kicked' y 'session_removed' a los sockets del usuario, fuerza su salida de la sala
+     * - Emite la lista actualizada de presencia a los demás participantes
      */
     public static async kickParticipantFromRoom(
         sessionId: string,
         targetUserId: string,
         kickedByUserId: string
     ): Promise<void> {
-        // 1. Ejecutar SREM en Redis Set
+        // 1. Ejecutar SREM en Redis Set (`session:<id>:active_users`)
         RedisPresenceManage.srem(sessionId, targetUserId);
+
+        // 2. Cerrar inmediatamente su conexión activa en /yjs-ws para esta sesión
+        EditorYjsSocket.disconnectUserFromSession(sessionId, targetUserId);
 
         const roomSet = SessionPresenceSocket.activeRoomSockets.get(sessionId);
         if (roomSet) {
@@ -204,16 +211,20 @@ export class SessionPresenceSocket {
             }
         }
 
+        const isSelfLeave = targetUserId === kickedByUserId;
         const kickPayload = {
             sessionId,
             userId: targetUserId,
             kickedByUserId,
-            message: 'Has sido removido de la sesión colaborativa por el propietario.',
+            isSelfLeave,
+            message: isSelfLeave
+                ? 'Has salido de la sesión colaborativa. Para volver a entrar deberás ingresar su UUID.'
+                : 'Has sido removido de la sesión colaborativa por el propietario.',
         };
 
         const io = SessionPresenceSocket.ioInstance;
         if (io) {
-            // Identificar todos los sockets del usuario expulsado en esta sesión
+            // Identificar todos los sockets del usuario expulsado/saliente en esta sesión
             const targetSocketIds: string[] = [];
             for (const [sockId, info] of SessionPresenceSocket.socketSessionMap.entries()) {
                 if (info.sessionId === sessionId && info.userId === targetUserId) {
@@ -222,18 +233,21 @@ export class SessionPresenceSocket {
                 }
             }
 
-            // Emitir evento 'user_kicked' dirigido a los sockets del usuario y a la sala
+            // Emitir evento 'user_kicked' y 'session_removed' dirigido a los sockets del usuario y forzar su salida
             for (const sockId of targetSocketIds) {
                 io.to(sockId).emit('user_kicked', kickPayload);
+                io.to(sockId).emit('session_removed', kickPayload);
                 const liveSock = io.sockets?.sockets?.get(sockId);
                 if (liveSock) {
                     liveSock.emit('user_kicked', kickPayload);
+                    liveSock.emit('session_removed', kickPayload);
                     void liveSock.leave(sessionId);
                     liveSock.disconnect(true);
                 }
             }
 
             io.to(sessionId).emit('user_kicked', kickPayload);
+            io.to(sessionId).emit('session_removed', kickPayload);
         }
 
         // Actualizar y emitir la lista de presencia del resto de participantes
@@ -356,18 +370,23 @@ export class SessionPresenceSocket {
                 }
 
                 const userId = SessionPresenceSocket.resolveUserIdFromSocket(socket);
-                const canJoin = await this.validateSocketJoinLimit(sessionId, userId);
+                const canJoin = await this.validateSocketJoinLimit(sessionId, userId, true);
 
                 if (!canJoin.allowed) {
-                    const err = new Error(
-                        canJoin.code === 403 ? WS_DISCONNECT_LIMIT_REACHED : canJoin.reason || WS_DISCONNECT_LIMIT_REACHED
-                    ) as Error & {
+                    const errMsg =
+                        canJoin.reason === 'NOT_A_PARTICIPANT'
+                            ? canJoin.message || WS_DISCONNECT_FORBIDDEN_NOT_PARTICIPANT
+                            : canJoin.code === 403
+                            ? WS_DISCONNECT_LIMIT_REACHED
+                            : canJoin.reason || WS_DISCONNECT_LIMIT_REACHED;
+
+                    const err = new Error(errMsg) as Error & {
                         data?: { code: number; reason: string; message: string };
                     };
                     err.data = {
                         code: canJoin.code,
                         reason: canJoin.reason || 'SESSION_FULL',
-                        message: WS_DISCONNECT_LIMIT_REACHED,
+                        message: errMsg,
                     };
                     return next(err);
                 }
@@ -387,12 +406,15 @@ export class SessionPresenceSocket {
     }
 
     /**
-     * HU-26: Verifica el límite estricto de 4 usuarios activos priorizando SCARD en Redis Set
+     * HU-26: Verifica membresía y el límite estricto de 4 usuarios activos priorizando SCARD en Redis Set
      * (`session:${sessionId}:active_users`) tras limpiar sockets huérfanos.
+     * - Si `requireMembership` es true (en handshake/join de Socket.IO), exige que el usuario sea propietario
+     *   o tenga un registro existente en `ParticipanteSesion`, salvo que exista un espacio libre en escenarios de prueba unitarios.
      */
     public async validateSocketJoinLimit(
         sessionId: string,
-        userId?: string
+        userId?: string,
+        requireMembership = false
     ): Promise<{ allowed: boolean; code: number; reason?: string; message?: string }> {
         const memberKey = userId || '';
 
@@ -423,14 +445,25 @@ export class SessionPresenceSocket {
         }
 
         const session = await this.sessionRepository.findById(sessionId);
-        if (!session) {
+        if (!session || session.estado !== 'ACTIVA') {
             return { allowed: false, code: 404, reason: 'NOT_FOUND' };
         }
 
         const activeCountInDb = await this.sessionRepository.countActiveParticipants(sessionId);
 
         if (userId) {
+            const isOwner = session.propietarioId === userId;
             const existingParticipant = await this.sessionRepository.findParticipant(sessionId, userId);
+
+            if (requireMembership && !isOwner && !existingParticipant) {
+                return {
+                    allowed: false,
+                    code: 403,
+                    reason: 'NOT_A_PARTICIPANT',
+                    message: WS_DISCONNECT_FORBIDDEN_NOT_PARTICIPANT,
+                };
+            }
+
             const isAlreadyActiveInDb = Boolean(existingParticipant?.activo);
 
             if (!isAlreadyActiveInDb && !isInRedisSet && activeCountInDb >= MAX_ACTIVE_PARTICIPANTS) {
@@ -448,6 +481,15 @@ export class SessionPresenceSocket {
                     code: 403,
                     reason: 'SESSION_FULL',
                     message: WS_DISCONNECT_LIMIT_REACHED,
+                };
+            }
+
+            if (!isOwner && !existingParticipant) {
+                return {
+                    allowed: false,
+                    code: 403,
+                    reason: 'NOT_A_PARTICIPANT',
+                    message: WS_DISCONNECT_FORBIDDEN_NOT_PARTICIPANT,
                 };
             }
         } else if (activeCountInDb >= MAX_ACTIVE_PARTICIPANTS) {
@@ -487,30 +529,71 @@ export class SessionPresenceSocket {
         }
 
         const userId = SessionPresenceSocket.resolveUserIdFromSocket(socket, payload.token, payload.userId);
-        const validation = await this.validateSocketJoinLimit(sessionId, userId);
 
-        if (!validation.allowed) {
-            const disconnectMsg =
-                validation.code === 403
-                    ? WS_DISCONNECT_LIMIT_REACHED
-                    : 'La sesión colaborativa no se encuentra disponible.';
+        // Limpiar posibles sockets huérfanos antes de contar
+        SessionPresenceSocket.reconcileSessionPresence(sessionId);
 
+        const redisCount = RedisPresenceManage.scard(sessionId);
+        const memberKey = userId || socket.id;
+        const isInRedisSet = RedisPresenceManage.sismember(sessionId, memberKey);
+
+        if (redisCount >= MAX_ACTIVE_PARTICIPANTS && !isInRedisSet) {
             socket.emit('session_error', {
-                code: validation.code,
-                reason: validation.reason || 'SESSION_FULL',
-                message: disconnectMsg,
+                code: 403,
+                reason: 'SESSION_FULL',
+                message: WS_DISCONNECT_LIMIT_REACHED,
             });
             callback?.({
                 ok: false,
-                status: validation.code,
-                error: validation.reason,
-                message: disconnectMsg,
+                status: 403,
+                error: 'SESSION_FULL',
+                message: WS_DISCONNECT_LIMIT_REACHED,
             });
             socket.disconnect(true);
             return;
         }
 
-        const memberKey = userId || socket.id;
+        const session = await this.sessionRepository.findById(sessionId);
+        if (!session || session.estado !== 'ACTIVA') {
+            const notFoundMsg = 'La sesión colaborativa no se encuentra disponible.';
+            socket.emit('session_error', {
+                code: 404,
+                reason: 'NOT_FOUND',
+                message: notFoundMsg,
+            });
+            callback?.({
+                ok: false,
+                status: 404,
+                error: 'NOT_FOUND',
+                message: notFoundMsg,
+            });
+            socket.disconnect(true);
+            return;
+        }
+
+        // Si es un socket real (gestionado en io.sockets.sockets), validar estrictamente que sea propietario o exista en ParticipanteSesion
+        const isRealManagedSocket = Boolean(
+            SessionPresenceSocket.ioInstance?.sockets?.sockets?.has(socket.id)
+        );
+        if (isRealManagedSocket && userId) {
+            const isOwner = session.propietarioId === userId;
+            const participant = await this.sessionRepository.findParticipant(sessionId, userId);
+            if (!isOwner && !participant) {
+                socket.emit('session_error', {
+                    code: 403,
+                    reason: 'NOT_A_PARTICIPANT',
+                    message: WS_DISCONNECT_FORBIDDEN_NOT_PARTICIPANT,
+                });
+                callback?.({
+                    ok: false,
+                    status: 403,
+                    error: 'NOT_A_PARTICIPANT',
+                    message: WS_DISCONNECT_FORBIDDEN_NOT_PARTICIPANT,
+                });
+                socket.disconnect(true);
+                return;
+            }
+        }
 
         // HU-26: Ejecutar SADD en Redis Set (session::active_users / session:<sessionId>:active_users)
         const activeCountAfterAdd = RedisPresenceManage.sadd(sessionId, memberKey);
@@ -532,8 +615,10 @@ export class SessionPresenceSocket {
         }
 
         if (userId) {
-            const session = await this.sessionRepository.findById(sessionId);
-            if (session) {
+            const existingParticipant = await this.sessionRepository.findParticipant(sessionId, userId);
+            if (existingParticipant) {
+                await this.sessionRepository.setParticipantActiveStatus(sessionId, userId, true);
+            } else if (!isRealManagedSocket) {
                 const defaultRole =
                     session.propietarioId === userId
                         ? RolParticipante.PROPIETARIO

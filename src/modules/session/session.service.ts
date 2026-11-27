@@ -39,7 +39,8 @@ export class SessionService {
     }
 
     /**
-     * Obtiene las sesiones colaborativas activas donde el usuario autenticado es propietario o participante.
+     * Obtiene las sesiones colaborativas activas donde el usuario autenticado es propietario
+     * o tiene un registro existente en ParticipanteSesion.
      */
     public async listActiveSessions(userId: string): Promise<ActiveSessionListItem[]> {
         if (!userId) {
@@ -47,6 +48,49 @@ export class SessionService {
         }
 
         return await this.sessionRepository.findActiveSessionsForUser(userId);
+    }
+
+    /**
+     * Obtiene el detalle de una sesión (GET /api/v1/sessions/:id) validando estrictamente que el usuario
+     * sea propietario o tenga un registro existente en ParticipanteSesion. Si no pertenece, rechaza con 403 Forbidden.
+     */
+    public async getSessionDetailsForMember(
+        sessionId: string,
+        userId: string
+    ): Promise<{
+        session: SesionColaborativa;
+        participant: ParticipantWithUser | null;
+        participants: ParticipantWithUser[];
+    }> {
+        if (!userId) {
+            throw new AppException('JWT_INVALID');
+        }
+
+        const session = await this.sessionRepository.findById(sessionId);
+        if (!session || session.estado !== 'ACTIVA') {
+            throw new AppException('NOT_FOUND');
+        }
+
+        const isOwner = session.propietarioId === userId;
+        const participant = await this.sessionRepository.findParticipant(sessionId, userId);
+
+        if (!isOwner && !participant) {
+            throw new AppException(
+                'FORBIDDEN_RESOURCE',
+                null,
+                'No tienes acceso a esta sesión colaborativa. Para unirte, ingresa el UUID en "Unirse a Sesión".'
+            );
+        }
+
+        const presenceSocket = new SessionPresenceSocket(this.sessionRepository);
+        const { participants } = await presenceSocket.buildRealtimePresenceParticipants(sessionId);
+        const currentParticipant = participants.find((p) => p.usuarioId === userId) || participant;
+
+        return {
+            session,
+            participant: currentParticipant,
+            participants,
+        };
     }
 
     /**
@@ -81,11 +125,16 @@ export class SessionService {
     }
 
     /**
-     * Expulsa a un participante de la sesión colaborativa (DELETE /api/v1/sessions/:id/participants/:userId):
-     * - Valida que req.user.sub === sesion.propietarioId (403 Forbidden si no es propietario, 404 si no existe).
-     * - Valida que el propietario no pueda expulsarse a sí mismo (400 Bad Request).
-     * - Elimina/desactiva el registro en ParticipanteSesion, ejecuta SREM en Redis, emite 'user_kicked'
-     *   dirigido al usuario expulsado, fuerza su desconexión de la sala y actualiza la lista de presencia del resto.
+     * Expulsa a un participante o permite a un colaborador salir voluntariamente de la sesión
+     * (DELETE /api/v1/sessions/:id/participants/:userId):
+     * - Si requesterUserId === sesion.propietarioId: puede expulsar a cualquier colaborador (targetUserId !== propietarioId),
+     *   pero NO a sí mismo por esta ruta (400 Bad Request; para borrar la sesión usa DELETE /api/v1/sessions/:id).
+     * - Si requesterUserId !== sesion.propietarioId: SOLO puede expulsarse/salirse a sí mismo (requesterUserId === targetUserId).
+     *   Si intenta expulsar a otro usuario o al propietario, retorna 403 Forbidden.
+     * - Elimina físicamente (`delete`) el registro del usuario en `ParticipanteSesion` en PostgreSQL.
+     * - Ejecuta SREM en Redis (`session:<id>:active_users`).
+     * - Emite 'user_kicked' y 'session_removed', fuerza su salida de Socket.IO y cierra su conexión en `/yjs-ws`.
+     * - Emite la lista actualizada de presencia a los demás participantes.
      */
     public async kickParticipant(
         sessionId: string,
@@ -94,6 +143,7 @@ export class SessionService {
     ): Promise<{
         sessionId: string;
         kickedUserId: string;
+        isSelfLeave: boolean;
         participants: ParticipantWithUser[];
     }> {
         if (!requesterUserId) {
@@ -105,20 +155,25 @@ export class SessionService {
             throw new AppException('NOT_FOUND');
         }
 
-        if (session.propietarioId !== requesterUserId) {
-            throw new AppException(
-                'FORBIDDEN_RESOURCE',
-                null,
-                'Solo el propietario de la sesión puede expulsar participantes.'
-            );
-        }
+        const isRequesterOwner = session.propietarioId === requesterUserId;
 
-        if (targetUserId === requesterUserId || targetUserId === session.propietarioId) {
-            throw new AppException(
-                'VALIDATION_FAILED',
-                null,
-                'El propietario de la sesión no puede expulsarse a sí mismo.'
-            );
+        if (isRequesterOwner) {
+            if (targetUserId === session.propietarioId) {
+                throw new AppException(
+                    'VALIDATION_FAILED',
+                    null,
+                    'El propietario de la sesión no puede expulsarse a sí mismo. Para eliminar la sesión utiliza DELETE /api/v1/sessions/:id.'
+                );
+            }
+        } else {
+            // Si no es el propietario, SOLO puede expulsarse/salirse a sí mismo
+            if (targetUserId !== requesterUserId || targetUserId === session.propietarioId) {
+                throw new AppException(
+                    'FORBIDDEN_RESOURCE',
+                    null,
+                    'No tienes permisos para expulsar a otros participantes de la sesión.'
+                );
+            }
         }
 
         const participant = await this.sessionRepository.findParticipant(sessionId, targetUserId);
@@ -126,7 +181,10 @@ export class SessionService {
             throw new AppException('NOT_FOUND', null, 'El participante indicado no pertenece a esta sesión.');
         }
 
+        // Eliminar físicamente (delete) el registro de ParticipanteSesion en PostgreSQL
         await this.sessionRepository.removeParticipantFromSession(sessionId, targetUserId);
+
+        // Ejecutar SREM en Redis, cerrar /yjs-ws, emitir user_kicked / session_removed y actualizar presencia
         await SessionPresenceSocket.kickParticipantFromRoom(sessionId, targetUserId, requesterUserId);
 
         const presenceSocket = new SessionPresenceSocket(this.sessionRepository);
@@ -135,14 +193,14 @@ export class SessionService {
         return {
             sessionId,
             kickedUserId: targetUserId,
+            isSelfLeave: targetUserId === requesterUserId,
             participants,
         };
     }
 
     /**
-     * Une a un usuario autenticado a una sesión colaborativa existente validando
-     * el límite estricto de máximo 4 participantes activos (HU-06-08).
-     * Emite el evento 'user_joined' con la lista actualizada de participantes.
+     * Une a un usuario autenticado a una sesión colaborativa existente mediante su UUID ("Unirse a Sesión"),
+     * validando el límite estricto de máximo 4 participantes activos y creando o reactivando su registro en ParticipanteSesion.
      */
     public async joinSession(sessionId: string, userId: string): Promise<JoinSessionResult> {
         if (!userId) {
