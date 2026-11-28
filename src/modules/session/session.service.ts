@@ -51,8 +51,9 @@ export class SessionService {
     }
 
     /**
-     * Obtiene el detalle de una sesión (GET /api/v1/sessions/:id) validando estrictamente que el usuario
-     * sea propietario o tenga un registro existente en ParticipanteSesion. Si no pertenece, rechaza con 403 Forbidden.
+     * Obtiene el detalle de una sesión (GET /api/v1/sessions/:id) para un usuario autenticado.
+     * Si la sesión está ACTIVA y el usuario aún no está registrado en ParticipanteSesion,
+     * lo registra automáticamente mientras haya menos de 4 usuarios activos.
      */
     public async getSessionDetailsForMember(
         sessionId: string,
@@ -71,15 +72,12 @@ export class SessionService {
             throw new AppException('NOT_FOUND');
         }
 
-        const isOwner = session.propietarioId === userId;
-        const participant = await this.sessionRepository.findParticipant(sessionId, userId);
+        let participant = await this.sessionRepository.findParticipant(sessionId, userId);
 
-        if (!isOwner && !participant) {
-            throw new AppException(
-                'FORBIDDEN_RESOURCE',
-                null,
-                'No tienes acceso a esta sesión colaborativa. Para unirte, ingresa el UUID en "Unirse a Sesión".'
-            );
+        if (!participant) {
+            const joinResult = await this.sessionRepository.joinSessionTransaction(sessionId, userId);
+            participant = joinResult.participant;
+            SessionPresenceSocket.emitUserJoined(sessionId, joinResult.participants);
         }
 
         const presenceSocket = new SessionPresenceSocket(this.sessionRepository);

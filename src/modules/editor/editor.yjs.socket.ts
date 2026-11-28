@@ -58,7 +58,7 @@ const MESSAGE_AWARENESS = 1;
  * - Mantiene cada Y.Doc en memoria con un periodo de gracia de 5 minutos después de desconectarse el último cliente
  *   antes de liberarlo de RAM, conservando el guardado en PostgreSQL y Redis por debounce de 5 segundos y al desconectar el último cliente.
  * - Persiste y restaura el estado binario CRDT en Redis (`yjs:state:<sessionId>`) para evitar rehidrataciones desde texto plano.
- * - Valida que el usuario sea propietario o tenga membresía activa en `ParticipanteSesion`, y permite cerrar su conexión al ser expulsado o salir.
+ * - Permite acceso y registra automáticamente al usuario autenticado en `ParticipanteSesion` mientras haya menos de 4 usuarios activos.
  */
 export class EditorYjsSocket {
     private wss: WsServer;
@@ -103,7 +103,7 @@ export class EditorYjsSocket {
                 EditorYjsSocket.stopClientHeartbeat(ws);
                 roomClients.delete(ws);
                 try {
-                    ws.close(4003, 'FORBIDDEN_NOT_PARTICIPANT');
+                    ws.close(4003, 'USER_REMOVED');
                 } catch {
                     // ignore
                 }
@@ -284,36 +284,34 @@ export class EditorYjsSocket {
                     return;
                 }
 
-                // Validar membresía: el usuario debe ser el propietario o existir en ParticipanteSesion
-                if (!userId) {
-                    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"NOT_A_PARTICIPANT"}');
-                    socket.destroy();
-                    return;
-                }
-
-                const isOwner = session.propietarioId === userId;
-                const participant = await this.sessionRepository.findParticipant(sessionId, userId);
-
-                if (!isOwner && !participant) {
-                    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"NOT_A_PARTICIPANT"}');
-                    socket.destroy();
-                    return;
-                }
-
                 const currentConnections = EditorYjsSocket.roomConnections.get(sessionId) ?? new Set<WsClient>();
-                const alreadyConnectedForUser = Array.from(currentConnections).some((c) => c.userId === userId);
+                const alreadyConnectedForUser = Boolean(
+                    userId && Array.from(currentConnections).some((c) => c.userId === userId)
+                );
                 if (currentConnections.size >= MAX_ACTIVE_PARTICIPANTS && !alreadyConnectedForUser) {
                     socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"SESSION_FULL"}');
                     socket.destroy();
                     return;
                 }
 
+                let participant = userId
+                    ? await this.sessionRepository.findParticipant(sessionId, userId)
+                    : null;
                 const activeCountInDb = await this.sessionRepository.countActiveParticipants(sessionId);
                 const isAlreadyActive = Boolean(participant?.activo);
                 if ((!isAlreadyActive && activeCountInDb >= MAX_ACTIVE_PARTICIPANTS) || activeCountInDb > MAX_ACTIVE_PARTICIPANTS) {
                     socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"code":403,"message":"SESSION_FULL"}');
                     socket.destroy();
                     return;
+                }
+
+                if (userId && !participant) {
+                    try {
+                        const joinResult = await this.sessionRepository.joinSessionTransaction(sessionId, userId);
+                        participant = joinResult.participant;
+                    } catch {
+                        // Ignorar errores no críticos de registro automático
+                    }
                 }
 
                 this.wss.handleUpgrade(req, socket, head, (ws) => {
